@@ -1,0 +1,9 @@
+GPU=NVIDIA GeForce RTX 5060 Laptop GPU
+SM=26
+Compute capability=12.0
+Memory bytes=8518369280
+CUDA runtime=13050
+CUDA driver API=13050
+cuBLAS=131000
+Workspace cap=67108864 bytes
+Seed=20261126

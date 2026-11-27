@@ -1,0 +1,7 @@
+Generating SQLite file gemm_trace.sqlite from gemm_trace.nsys-rep
+Processing [gemm_trace.sqlite] with [C:\Program Files\NVIDIA Corporation\Nsight Systems 2026.5.2\target-windows-x64\reports\cuda_gpu_kern_sum.py]... 
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+63.3,441540,1,441540.0,441540.0,441540,441540,0.0,"void mysgemm_v7<(int)128, (int)128, (int)8, (int)8, (int)8>(int, int, int, float, const float *, const float *, float, float *)"
+33.4,233108,1,233108.0,233108.0,233108,233108,0.0,void cutlass::Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nn_align1>(T1::Params)
+3.2,22402,2,11201.0,11201.0,11041,11361,226.3,"init(float *, unsigned long long)"
+

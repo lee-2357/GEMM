@@ -1,0 +1,6 @@
+group,M,N,K,custom_ms,cublas_ms,custom_GFLOPS,cublas_GFLOPS,custom_over_cublas,max_abs_error,max_scaled_error,validation
+smoke,1,1,0,0,0,0,0,0,0,0,PASS
+smoke,65,33,31,0,0,0,0,0,3.337860107e-06,0.001132712954,PASS
+smoke,129,257,35,0,0,0,0,0,6.675720215e-06,0.00204427019,PASS
+smoke,512,8,500000,0,0,0,0,0,6.196044922,834.6152333,FAIL
+smoke,256,256,4096,0,0,0,0,0,0.005584716797,1.102970681,FAIL
