@@ -1,0 +1,61 @@
+--- kernel_7_original_snapshot.cuh
++++ kernel_7_rasterized.cuh
+@@ -1,13 +1,14 @@
+ #pragma once
+ #include <cuda_runtime.h>
++#include "cutlass_rasterization/threadblock_swizzle.h"
+ 
+ // 非负整数 a、正整数 b 的向上取整除法。
+ #define CEIL_DIV(a, b) ((a) / (b) + ((a) % (b) != 0))
+ 
+-template<int BM, int BN, int BK, int TM, int TN>
+-__global__ void mysgemm_v7(
++template<int BM, int BN, int BK, int TM, int TN, int SwizzleWidth = 4>
++__global__ void mysgemm_v7_rasterized(
+     int M, int N, int K, float alpha,
+-    const float* A, const float* B, float beta, float* C)
++    const float* A, const float* B, float beta, float* C, int log_tile)
+ {
+     static_assert(BM > 0 && BN > 0 && BK > 0 && TM > 0 && TN > 0);
+ 
+@@ -22,8 +23,12 @@
+     const int tid = threadIdx.x;
+     const int thread_x = (tid % THREADS_X) * TN;
+     const int thread_y = (tid / THREADS_X) * TM; // 指向当前thread的初始方向
+-    const size_t block_x = size_t(blockIdx.x) * BN;
+-    const size_t block_y = size_t(blockIdx.y) * BM;
++    using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<SwizzleWidth>;
++    const auto tile = Swizzle::get_tile_offset(log_tile);
++    // Padding CTAs must return uniformly before any barrier.
++    if (tile.m() >= CEIL_DIV(M, BM) || tile.n() >= CEIL_DIV(N, BN)) return;
++    const size_t block_x = size_t(tile.n()) * BN;
++    const size_t block_y = size_t(tile.m()) * BM;
+ 
+     __shared__ float As[2][BM * BK], Bs[2][BK * BN];
+     float ar[LA], br[LB]; // 下一 tile 的搬运寄存器
+@@ -120,8 +125,8 @@
+         }
+ }
+ 
+-template<int BM, int BN, int BK, int TM, int TN>
+-cudaError_t launch_mysgemm_v7(
++template<int BM, int BN, int BK, int TM, int TN, int SwizzleWidth = 4>
++cudaError_t launch_mysgemm_v7_rasterized(
+     int M, int N, int K, float alpha,
+     const float* A, const float* B, float beta, float* C)
+ {
+@@ -136,8 +141,11 @@
+ 
+     // block 仍是一维，逻辑上将线程映射到 x、y 两个方向。
+     dim3 block(NT);
+-    dim3 grid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
+-    mysgemm_v7<BM, BN, BK, TM, TN>
+-        <<<grid, block>>>(M, N, K, alpha, A, B, beta, C);
++    using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<SwizzleWidth>;
++    auto tiled = Swizzle::get_tiled_shape({M,N,K}, {BM,BN,BK}, 1);
++    dim3 grid = Swizzle::get_grid_shape(tiled);
++    int log_tile = Swizzle::get_log_tile(tiled);
++    mysgemm_v7_rasterized<BM, BN, BK, TM, TN, SwizzleWidth>
++        <<<grid, block>>>(M, N, K, alpha, A, B, beta, C, log_tile);
+     return cudaGetLastError();
+ }

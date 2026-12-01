@@ -1,0 +1,7 @@
+GPU=NVIDIA GeForce RTX 5060 Laptop GPU
+CC=12.0
+SMs=26
+cuBLAS=131000
+Precision=strict FP32, no TF32/Tensor Core
+CTA residency=1,1,1,1
+Persistent grid=min(SM count, output task batches)

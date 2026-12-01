@@ -1,0 +1,157 @@
+#pragma once
+#include <cuda_runtime.h>
+#include <cuda/barrier>
+#include <algorithm>
+#include "../cutlass_threadblock_swizzle.h"
+
+// RTX SM120 SIMT adaptation of CUTLASS producer/consumer scheduling concepts.
+// Arithmetic is kernel7's row-major FP32 8x8 microtile, in increasing K order.
+// This is not an SM90 TMA/WGMMA kernel or a CUTLASS library instantiation.
+namespace kernel7_ws_v2 {
+using Barrier = cuda::barrier<cuda::thread_scope_block>;
+struct Tile { int m,n; bool valid; };
+template<bool Raster> __host__ __device__ inline Tile tile_coord(int task,int mt,int nt) {
+    if constexpr(!Raster) return {task/nt, task%nt, task<mt*nt};
+    else {
+        using S=cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<4>;
+        int log=S::get_log_tile({mt,nt,1}), width=1<<log, gx=mt*width;
+        int x=task%gx,y=task/gx;
+        int m=x>>log,n=(y<<log)+(x&(width-1));
+        return {m,n,m<mt&&n<nt};
+    }
+}
+
+// Cooperative: Lanes=1, Consumers=256: two 128-thread groups split M.
+// Ping-pong: Lanes=2, Consumers=128: one 128-thread group per output tile.
+// Hybrid: Lanes=2, Consumers=256: two cooperative groups per tile, two tiles.
+template<int Lanes,int BM,int BN,int BK,int TM,int TN,int Producer,bool Raster,int Residency=1>
+__global__ __launch_bounds__(Producer+Lanes*((BM/TM)*(BN/TN)),1)
+void persistent(int M,int N,int K,float alpha,const float* A,
+                           const float* B,float beta,float* C,int tasks) {
+    constexpr int Consumers=(BM/TM)*(BN/TN);
+    static_assert(BM%TM==0 && BN%TN==0);
+    __shared__ float sa[Lanes][2][(BM+1)*BK], sb[Lanes][2][BK*BN];
+    __shared__ Barrier filled[Lanes][2], empty[Lanes][2];
+    if(threadIdx.x==0) {
+        for(int lane=0;lane<Lanes;lane++)for(int slot=0;slot<2;slot++) {
+            init(&filled[lane][slot],(Producer+Consumers)/32);
+            init(&empty[lane][slot],(Producer+Consumers)/32);
+        }
+    }
+    __syncthreads();
+    const int mt=(M+BM-1)/BM,nt=(N+BN-1)/BN;
+    const int kt=K/BK+(K%BK!=0);
+    const int batches=(tasks+Lanes-1)/Lanes;
+    const int iterations=(batches-1-int(blockIdx.x))/int(gridDim.x)+1;
+    if(threadIdx.x<Producer) {
+        int tid=threadIdx.x;
+        // Ordered producer visits output lanes 0,1 for each K stage. Each lane
+        // has its own two-slot ring and independent empty/filled phase barriers.
+        for(int iteration=0;iteration<iterations;iteration++) {
+            int batch=blockIdx.x+iteration*gridDim.x;
+            for(int k=0;k<kt;k++)for(int lane=0;lane<Lanes;lane++) {
+                int seq=iteration*kt+k,slot=seq&1;
+                if(seq>=2){if((tid&31)==0)empty[lane][slot].arrive_and_wait();__syncwarp();}
+                Tile tile=tile_coord<Raster>(batch*Lanes+lane,mt,nt);
+                if(batch*Lanes+lane>=tasks)tile.valid=false;
+                for(int p=tid;p<BM*BK;p+=Producer) {
+                    int row=tile.m*BM+p/BK,col=k*BK+p%BK;
+                    sa[lane][slot][(p%BK)*(BM+1)+p/BK]=tile.valid&&row<M&&col<K?A[size_t(row)*K+col]:0.f;
+                }
+                for(int p=tid;p<BK*BN;p+=Producer) {
+                    int row=k*BK+p/BN,col=tile.n*BN+p%BN;
+                    sb[lane][slot][p]=tile.valid&&row<K&&col<N?B[size_t(row)*N+col]:0.f;
+                }
+                __syncwarp();
+                if((tid&31)==0)(void)filled[lane][slot].arrive();
+            }
+        }
+        // Drain the last outstanding consumer releases before reinitialization.
+        int total=iterations*kt;
+        for(int seq=(total>2?total-2:0);seq<total;seq++)
+            for(int lane=0;lane<Lanes;lane++){if((tid&31)==0)empty[lane][seq&1].arrive_and_wait();__syncwarp();}
+    } else {
+        int lane=(int(threadIdx.x)-Producer)/Consumers;
+        int local=(int(threadIdx.x)-Producer)%Consumers;
+        for(int iteration=0;iteration<iterations;iteration++) {
+            int batch=blockIdx.x+iteration*gridDim.x;
+            Tile tile=tile_coord<Raster>(batch*Lanes+lane,mt,nt);
+            if(batch*Lanes+lane>=tasks)tile.valid=false;
+            float acc[TM][TN]={};
+            for(int k0=0;k0<kt;k0++) {
+                int seq=iteration*kt+k0,slot=seq&1;
+                if((local&31)==0)filled[lane][slot].arrive_and_wait();
+                __syncwarp();
+                const int ty=(local/(BN/TN))*TM;
+                const int tx=(local%(BN/TN))*(TN>=8?TN/2:TN);
+                #pragma unroll
+                for(int k=0;k<BK;k++) {
+                    float af[TM],bf[TN];
+                    #pragma unroll
+                    for(int y=0;y<TM;y++)af[y]=sa[lane][slot][k*(BM+1)+ty+y];
+                    #pragma unroll
+                    for(int x=0;x<TN;x++) {
+                        int col=TN>=8?tx+(x%(TN/2))+(x/(TN/2))*(BN/2):tx+x;
+                        bf[x]=sb[lane][slot][k*BN+col];
+                    }
+                    #pragma unroll
+                    for(int y=0;y<TM;y++)
+                        #pragma unroll
+                        for(int x=0;x<TN;x++)acc[y][x]+=af[y]*bf[x];
+                }
+                __syncwarp();
+                if((local&31)==0)(void)empty[lane][slot].arrive();
+            }
+            // Independent lane barriers let the other consumer compute while
+            // this lane performs its epilogue (no CTA-wide barrier here).
+            int ty=(local/(BN/TN))*TM;
+            int tx=(local%(BN/TN))*(TN>=8?TN/2:TN);
+            #pragma unroll
+            for(int y=0;y<TM;y++)
+                #pragma unroll
+                for(int x=0;x<TN;x++) {
+                    int col=TN>=8?tx+(x%(TN/2))+(x/(TN/2))*(BN/2):tx+x;
+                    int row=tile.m*BM+ty+y;col+=tile.n*BN;
+                    if(tile.valid&&row<M&&col<N) {
+                        size_t p=size_t(row)*N+col;
+                        C[p]=alpha*acc[y][x]+(beta==0.f?0.f:beta*C[p]);
+                    }
+                }
+
+        }
+    }
+    __syncthreads();
+    if(threadIdx.x==0)for(int lane=0;lane<Lanes;lane++)for(int slot=0;slot<2;slot++) {
+        filled[lane][slot].~Barrier();empty[lane][slot].~Barrier();
+    }
+}
+
+// A plan caches launch resources outside the timed region. No per-call device
+// property queries, allocations, host synchronization, or alternate-kernel fallback.
+template<int Lanes,int BM,int BN,int BK,int TM,int TN,int Producer,bool Raster,int Residency=1> struct Plan {
+    int sm_count=0,blocks_per_sm=0;
+    cudaError_t initialize() {
+        int device;auto e=cudaGetDevice(&device);if(e!=cudaSuccess)return e;
+        e=cudaDeviceGetAttribute(&sm_count,cudaDevAttrMultiProcessorCount,device);
+        if(e!=cudaSuccess)return e;
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm,
+            persistent<Lanes,BM,BN,BK,TM,TN,Producer,Raster,Residency>,Producer+Lanes*((BM/TM)*(BN/TN)),0);
+    }
+    cudaError_t run(int M,int N,int K,float alpha,const float*A,const float*B,
+                    float beta,float*C,cudaStream_t stream=0)const {
+        if(M<0||N<0||K<0)return cudaErrorInvalidValue;
+        if(!M||!N)return cudaSuccess;
+        if(sm_count<=0||blocks_per_sm<=0)return cudaErrorInvalidConfiguration;
+        int mt=(M+BM-1)/BM,nt=(N+BN-1)/BN,tasks=mt*nt;
+        if constexpr(Raster) {
+            using S=cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<4>;
+            dim3 g=S::get_grid_shape({mt,nt,1});tasks=int(g.x*g.y);
+        }
+        int blocks=std::min(sm_count*std::min(Residency,blocks_per_sm),(tasks+Lanes-1)/Lanes);
+        persistent<Lanes,BM,BN,BK,TM,TN,Producer,Raster,Residency><<<blocks,Producer+Lanes*((BM/TM)*(BN/TN)),0,stream>>>
+            (M,N,K,alpha,A,B,beta,C,tasks);
+        return cudaGetLastError();
+    }
+};
+}
+

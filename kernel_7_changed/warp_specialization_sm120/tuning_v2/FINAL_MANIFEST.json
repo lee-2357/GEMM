@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-01",
+  "gpu": "RTX 5060 Laptop SM120",
+  "baseline_sha256": "551bfc78a65c819e99136ec48748749b7950c29ca1986e31161a735465db1253",
+  "strict_fp32": true,
+  "fallback_to_kernel7": false,
+  "native_tensor_core": false,
+  "full_shapes": 118,
+  "deepbench_nn_shapes": 77,
+  "valid_deepbench_shapes_for_performance": 73,
+  "modified_method_shape_rows": 472,
+  "bit_mismatch_rows": 0,
+  "files": {
+    "kernel7_cooperative.cuh": "7d5c34b79af46d0bf74ae8867b0ac8a94bfdafe65fe8d20c3f35ca10db717967",
+    "kernel7_cooperative_pingpong.cuh": "aecfd9c471d09a6320f7666bebc353e5bc28b5ccbd3bb088184f617ccce033a9",
+    "kernel7_cooperative_pingpong_raster.cuh": "db58fb1c42da22bbae0f1fd87824d82c1f6000946caab3a3c01db11e578e3e86",
+    "kernel7_pingpong.cuh": "23ecdfe13c7e3992522b49bf2800ee79f98335e2b8e35dcab9ebc96323720c2b",
+    "ws_core_v2.h": "7d112b7657e91614d161b722a24ad2d7c4358bb45e66d9e55d590a09e079460a",
+    "tuned_plans.h": "468946affa1decae2968666a39fe350f921e77693f2b6ce94b0fc52f6b5d7de2",
+    "benchmark_final.cu": "2e14d171e16285277297bfd628c70a897725a8b5fda8294e977d834fc42fe730"
+  },
+  "checks": {
+    "memcheck": "0 errors, smoke 9 shapes",
+    "synccheck": "0 errors, smoke 9 shapes",
+    "racecheck": "0 hazards, 0 errors, 0 warnings, smoke 9 shapes",
+    "public_api_initialization": "all 4 succeeded"
+  },
+  "strict_all_shape_performance_target_met": false
+}

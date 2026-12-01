@@ -1,0 +1,10 @@
+M,N,K,cooperative,pingpong,hybrid,raster
+1,1,0,thin,thin,thin,thin
+17,19,1,narrow,narrow,narrow,narrow
+129,257,17,small_plan,small_plan,small_plan,small_plan
+257,769,33,medium,medium,medium,medium
+1025,1025,7,large,large,large,large
+2048,2048,17,large,large,large,large
+1024,1024,0,medium,medium,medium,medium
+0,17,31,narrow,narrow,narrow,narrow
+17,0,31,thin,thin,thin,thin
