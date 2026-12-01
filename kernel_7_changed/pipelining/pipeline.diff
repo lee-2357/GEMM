@@ -1,0 +1,77 @@
+--- original
++++ pipeline
+@@ -5,7 +5,7 @@
+ #define CEIL_DIV(a, b) ((a) / (b) + ((a) % (b) != 0))
+ 
+ template<int BM, int BN, int BK, int TM, int TN>
+-__global__ void mysgemm_v7(
++__global__ void mysgemm_v7_pipeline(
+     int M, int N, int K, float alpha,
+     const float* A, const float* B, float beta, float* C)
+ {
+@@ -27,7 +27,7 @@
+ 
+     __shared__ float As[2][BM * BK], Bs[2][BK * BN];
+     float ar[LA], br[LB]; // 下一 tile 的搬运寄存器
+-    float af[TM], bf[TN]; // 当前计算使用的片段
++    float af[2][TM], bf[2][TN]; // 当前计算使用的片段
+     float acc[TM][TN] = {};
+ 
+     // Global → 寄存器：按元素编号分工，矩阵边界外补零。
+@@ -81,23 +81,24 @@
+         bool has_next = k0 + BK < size_t(K);
+         if (has_next) prefetch(k0 + BK); // 提前加载下一 tile
+ 
++        // Register-fragment double buffering: issue next shared loads before current FMAs.
+         #pragma unroll
+-        for (int k = 0; k < BK; ++k) {
++        for (int y=0;y<TM;++y) af[0][y]=thread_y+y<BM?As[current][(thread_y+y)*BK]:0.f;
++        #pragma unroll
++        for (int x=0;x<TN;++x) bf[0][x]=thread_x+x<BN?Bs[current][thread_x+x]:0.f;
++        #pragma unroll
++        for (int k=0;k<BK;++k) {
++            int slot=k&1;
++            if(k+1<BK){
++                #pragma unroll
++                for(int y=0;y<TM;++y) af[slot^1][y]=thread_y+y<BM?As[current][(thread_y+y)*BK+k+1]:0.f;
++                #pragma unroll
++                for(int x=0;x<TN;++x) bf[slot^1][x]=thread_x+x<BN?Bs[current][(k+1)*BN+thread_x+x]:0.f;
++            }
+             #pragma unroll
+-            for (int y = 0; y < TM; ++y)
+-                af[y] = thread_y + y < BM
+-                    ? As[current][(thread_y + y) * BK + k] : 0.f;
+-
+-            #pragma unroll
+-            for (int x = 0; x < TN; ++x)
+-                bf[x] = thread_x + x < BN
+-                    ? Bs[current][k * BN + thread_x + x] : 0.f;
+-
+-            #pragma unroll
+-            for (int y = 0; y < TM; ++y)
++            for(int y=0;y<TM;++y)
+                 #pragma unroll
+-                for (int x = 0; x < TN; ++x)
+-                    acc[y][x] += af[y] * bf[x];
++                for(int x=0;x<TN;++x) acc[y][x]+=af[slot][y]*bf[slot][x];
+         }
+ 
+         if (has_next) {
+@@ -121,7 +122,7 @@
+ }
+ 
+ template<int BM, int BN, int BK, int TM, int TN>
+-cudaError_t launch_mysgemm_v7(
++cudaError_t launch_mysgemm_v7_pipeline(
+     int M, int N, int K, float alpha,
+     const float* A, const float* B, float beta, float* C)
+ {
+@@ -137,7 +138,7 @@
+     // block 仍是一维，逻辑上将线程映射到 x、y 两个方向。
+     dim3 block(NT);
+     dim3 grid(CEIL_DIV(N, BN), CEIL_DIV(M, BM));
+-    mysgemm_v7<BM, BN, BK, TM, TN>
++    mysgemm_v7_pipeline<BM, BN, BK, TM, TN>
+         <<<grid, block>>>(M, N, K, alpha, A, B, beta, C);
+     return cudaGetLastError();
+ }

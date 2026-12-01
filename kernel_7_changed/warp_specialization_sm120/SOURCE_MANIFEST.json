@@ -1,0 +1,10 @@
+{
+  "date": "2026-12-01",
+  "gpu": "RTX 5060 Laptop SM120",
+  "baseline_sha256": "551bfc78a65c819e99136ec48748749b7950c29ca1986e31161a735465db1253",
+  "CUTLASS_commit": "5c179edeb3e2abd0dd1da18bd1aa88ee98e4f8ee",
+  "CUTLASS_used_code": "cutlass_threadblock_swizzle.h, GEMM-only adapted IdentitySwizzle<4> copied from previous experiment",
+  "design_source": "https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html#hopper-warp-specialization",
+  "synchronization": "CUDA CCCL cuda::barrier, block-scope, phase reuse",
+  "implementation": "Custom SM120 SIMT adaptation; not a native CUTLASS Tensor Core GEMM. Producer=32 threads; consumer groups=128 threads."
+}

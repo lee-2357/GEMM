@@ -1,0 +1,13 @@
+{
+  "commit": "5c179edeb3e2abd0dd1da18bd1aa88ee98e4f8ee",
+  "files": [
+    "GemmIdentityThreadblockSwizzle GEMM-only subset"
+  ],
+  "original_sha256": "551bfc78a65c819e99136ec48748749b7950c29ca1986e31161a735465db1253",
+  "upstream_url": "https://github.com/NVIDIA/cutlass/blob/5c179edeb3e2abd0dd1da18bd1aa88ee98e4f8ee/include/cutlass/gemm/threadblock/threadblock_swizzle.h",
+  "adaptation": "GEMM-only GemmIdentityThreadblockSwizzle methods extracted. Removed Conv overloads and unused includes. Replaced CUTLASS annotations with CUDA annotations and index_remat wrappers with blockIdx; minimal GemmCoord adapter. No Stream-K or split-K used.",
+  "copied_headers_sha256": {
+    "threadblock_swizzle.h": "f3c13465c38f565ce57c8b115d0bd4951398979aa34dcd52e4d5931a48a7b3c3",
+    "threadblock_swizzle.upstream.h": "5feb68869fb25cbddef1275131ea8ce64ac6646675a6c59fe307f6c3544c59d5"
+  }
+}
