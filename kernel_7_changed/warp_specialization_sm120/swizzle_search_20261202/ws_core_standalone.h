@@ -40,18 +40,16 @@ Producer 与 Consumer 角色固定
 // Arithmetic is row-major FP32 FMA in increasing K order; microtiles are tuned.
 // This is not an SM90 TMA/WGMMA kernel or a CUTLASS library instantiation.
 namespace standalone_ws {
-__device__ __forceinline__ void named_wait(int id,int count){asm volatile("bar.sync %0, %1;"::"r"(id),"r"(count):"memory");}// PTX barrier操作
+    //它执行 PTX 指令 bar.sync：当前线程在编号为 id 的屏障处等待，直到预期的 count 个线程都到达，之后才继续执行。
+__device__ __forceinline__ void named_wait(int id,int count){asm volatile("bar.sync %0, %1;"::"r"(id),"r"(count):"memory");}
 __device__ __forceinline__ void named_arrive(int id,int count){asm volatile("bar.arrive %0, %1;"::"r"(id),"r"(count):"memory");} // PTX 把参数放入GPU寄存器操作？
+
+struct Tile { int m,n; bool valid; };
 /*
-task：当前线程块处理的第几个逻辑 tile
-mt：M 方向的 tile 数量
-nt：N 方向的 tile 数量
-Raster：是否启用 Tile 交错排列
-valid = task < mt * nt;
+task 是第几个输出 tile 的编号，范围通常是 0 到 mt * nt - 1。它不是矩阵元素坐标，也不是 CTA 编号。在 kernel 中它由 batch * Lanes + lane 得到。
+mt、nt 分别是 M、N 方向上有多少个 tile。函数返回的 m、n 是 tile 坐标，不是元素下标。
+Tile 里还包含 valid，表示 task 是否在有效 tile 范围内。
 */
-struct Tile { int m,n; bool valid; }; // M是tile  M's direction coordinate;n is N's direction coordinate
-// Compact strips: final N strip has actual width min(W, remaining N).
-// Width=0 preserves the old automatic 1/2/4 selection.
 template<bool Raster,int Width> __host__ __device__ inline Tile tile_coord(int task,int mt,int nt){
  if constexpr(!Raster)return {task/nt,task%nt,task<mt*nt};
  int width;
@@ -107,12 +105,17 @@ void persistent(int M,int N,int K,float alpha,const float* A,
         for(int iteration=0;iteration<iterations;iteration++) {
             int batch=blockIdx.x+iteration*gridDim.x;
             for(int k=0;k<kt;k++)for(int lane=0;lane<Lanes;lane++) {
+                // seq：当前 CTA 处理序列中的 K 分块编号。iteration 表示这个 CTA 正在处理第几轮 batch，k 表示该轮里的第几个 K 分块；合起来让编号连续递增。
+                // slot：当前 K 分块使用哪个共享内存缓冲槽。
                 int seq=iteration*kt+k,slot=seq&1;
+                // 不知道这里的id为什么是这个表达式2+lane*4+slot*2？
                 if(seq>=2) named_wait(2+lane*4+slot*2,Producer+Consumers);
                 Tile tile=tile_coord<Raster,Width>(batch*Lanes+lane,mt,nt);
                 if(batch*Lanes+lane>=tasks)tile.valid=false;
+                // 等效于K%4==0
                 if ((K&3)==0) {
                     for(int p=tid*4;p<BM*BK;p+=Producer*4){
+                        // row和col分别表示当前thread需要搬运的（4个float）的全局列坐标起始row和col
                         int row=tile.m*BM+p/BK,col=k*BK+p%BK;
                         bool valid=tile.valid&&row<M&&col+3<K;
                         // __pipeline_memcpy_async 来源于：#include <cuda_pipeline_primitives.h>
