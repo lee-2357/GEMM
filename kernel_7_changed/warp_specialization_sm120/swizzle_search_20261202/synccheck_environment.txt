@@ -1,0 +1,4 @@
+GPU=NVIDIA GeForce RTX 5060 Laptop GPU
+SMs=26
+cuBLAS=131000
+Strict FP32; unchanged Family=3 tile policy; widths=1,2,4,8,16,32; local-auto and original tuning_v2

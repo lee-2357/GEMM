@@ -1,0 +1,36 @@
+{
+  "objective": "maximum geometric mean speed versus tuning_v2 on 73 passing DeepBench NN shapes",
+  "best_global_width": 4,
+  "summary": [
+    {
+      "width": 1,
+      "count": 73,
+      "geomean_vs_tuning_v2": 0.9850647166759658
+    },
+    {
+      "width": 2,
+      "count": 73,
+      "geomean_vs_tuning_v2": 0.990624234373432
+    },
+    {
+      "width": 4,
+      "count": 73,
+      "geomean_vs_tuning_v2": 0.9943099378843034
+    },
+    {
+      "width": 8,
+      "count": 73,
+      "geomean_vs_tuning_v2": 0.9927201052770328
+    },
+    {
+      "width": 16,
+      "count": 73,
+      "geomean_vs_tuning_v2": 0.9913723274658744
+    },
+    {
+      "width": 32,
+      "count": 73,
+      "geomean_vs_tuning_v2": 0.9866961674303412
+    }
+  ]
+}

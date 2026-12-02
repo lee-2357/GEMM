@@ -1,0 +1,113 @@
+--- 
++++ 
+@@ -3,7 +3,7 @@
+ #include <cuda/barrier>
+ #include <cuda_pipeline.h>
+ #include <algorithm>
+-#include "../cutlass_threadblock_swizzle.h"
++// Standalone mapping; no CUTLASS dependency.
+ 
+ /*
+ 输出 tile 列表
+@@ -39,7 +39,7 @@
+ // RTX SM120 SIMT adaptation of CUTLASS producer/consumer scheduling concepts.
+ // Arithmetic is row-major FP32 FMA in increasing K order; microtiles are tuned.
+ // This is not an SM90 TMA/WGMMA kernel or a CUTLASS library instantiation.
+-namespace kernel7_ws_v2 {
++namespace standalone_ws {
+ __device__ __forceinline__ void named_wait(int id,int count){asm volatile("bar.sync %0, %1;"::"r"(id),"r"(count):"memory");}// PTX barrier操作
+ __device__ __forceinline__ void named_arrive(int id,int count){asm volatile("bar.arrive %0, %1;"::"r"(id),"r"(count):"memory");} // PTX 把参数放入GPU寄存器操作？
+ /*
+@@ -50,16 +50,17 @@
+ valid = task < mt * nt;
+ */
+ struct Tile { int m,n; bool valid; }; // M是tile  M's direction coordinate;n is N's direction coordinate
+-template<bool Raster> __host__ __device__ inline Tile tile_coord(int task,int mt,int nt) {
+-    if constexpr(!Raster) return {task/nt, task%nt, task<mt*nt};
+-    else {
+-        using S=cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<4>;
+-        int log=(nt%4==0 && nt>=4)?2:(nt%2==0 && nt>=2)?1:0;
+-        int width=1<<log, gx=mt*width;
+-        int x=task%gx,y=task/gx;
+-        int m=x>>log,n=(y<<log)+(x&(width-1));
+-        return {m,n,m<mt&&n<nt};
+-    }
++// Compact strips: final N strip has actual width min(W, remaining N).
++// Width=0 preserves the old automatic 1/2/4 selection.
++template<bool Raster,int Width> __host__ __device__ inline Tile tile_coord(int task,int mt,int nt){
++ if constexpr(!Raster)return {task/nt,task%nt,task<mt*nt};
++ int width;
++ if constexpr(Width==0)width=nt%4==0&&nt>=4?4:nt%2==0&&nt>=2?2:1;
++ else width=Width<nt?Width:nt;
++ int strip=task/(mt*width),n0=strip*width;
++ int actual=width<nt-n0?width:nt-n0;
++ int offset=task-strip*mt*width;
++ return {offset/actual,n0+offset%actual,task<mt*nt};
+ }
+ 
+ // Tunable persistent SIMT producer/consumer pipeline. Configurations determine
+@@ -72,7 +73,7 @@
+ Raster	是否启用 tile 坐标 swizzle
+ Residency	每个 SM 最大驻留线程块倍数限制
+ */
+-template<int Lanes,int BM,int BN,int BK,int TM,int TN,int Producer,bool Raster,int Residency=1>
++template<int Lanes,int BM,int BN,int BK,int TM,int TN,int Producer,bool Raster,int Residency=1,int Width=0>
+ __global__ __launch_bounds__(Producer+Lanes*((BM/TM)*(BN/TN)),1)
+ void persistent(int M,int N,int K,float alpha,const float* A,
+                            const float* B,float beta,float* C,int tasks) {
+@@ -108,7 +109,7 @@
+             for(int k=0;k<kt;k++)for(int lane=0;lane<Lanes;lane++) {
+                 int seq=iteration*kt+k,slot=seq&1;
+                 if(seq>=2) named_wait(2+lane*4+slot*2,Producer+Consumers);
+-                Tile tile=tile_coord<Raster>(batch*Lanes+lane,mt,nt);
++                Tile tile=tile_coord<Raster,Width>(batch*Lanes+lane,mt,nt);
+                 if(batch*Lanes+lane>=tasks)tile.valid=false;
+                 if ((K&3)==0) {
+                     for(int p=tid*4;p<BM*BK;p+=Producer*4){
+@@ -157,7 +158,7 @@
+         int local=(int(threadIdx.x)-Producer)%Consumers;// local：线程在当前输出 tile 内的编号
+         for(int iteration=0;iteration<iterations;iteration++) {
+             int batch=blockIdx.x+iteration*gridDim.x;
+-            Tile tile=tile_coord<Raster>(batch*Lanes+lane,mt,nt);
++            Tile tile=tile_coord<Raster,Width>(batch*Lanes+lane,mt,nt);
+             if(batch*Lanes+lane>=tasks)tile.valid=false;
+             float acc[TM][TN]={};// acc：累加结果片段
+             for(int k0=0;k0<kt;k0++) {
+@@ -214,7 +215,7 @@
+ 
+ // A plan caches launch resources outside the timed region. No per-call device
+ // property queries, allocations, host synchronization, or alternate-kernel fallback.
+-template<int Lanes,int BM,int BN,int BK,int TM,int TN,int Producer,bool Raster,int Residency=1> struct Plan {
++template<int Lanes,int BM,int BN,int BK,int TM,int TN,int Producer,bool Raster,int Residency=1,int Width=0> struct Plan {
+     int sm_count=0,blocks_per_sm=0;
+     cudaError_t initialize() {
+         int device;auto e=cudaGetDevice(&device);if(e!=cudaSuccess)return e;
+@@ -222,11 +223,11 @@
+         if(e!=cudaSuccess)return e;
+         constexpr int shared=Lanes*2*(BM*(BK+4)+BK*BN)*sizeof(float);
+         if constexpr(shared>48000){
+-            e=cudaFuncSetAttribute(persistent<Lanes,BM,BN,BK,TM,TN,Producer,Raster,Residency>,cudaFuncAttributeMaxDynamicSharedMemorySize,shared);
++            e=cudaFuncSetAttribute(persistent<Lanes,BM,BN,BK,TM,TN,Producer,Raster,Residency,Width>,cudaFuncAttributeMaxDynamicSharedMemorySize,shared);
+             if(e!=cudaSuccess)return e;
+         }
+         return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm,
+-            persistent<Lanes,BM,BN,BK,TM,TN,Producer,Raster,Residency>,Producer+Lanes*((BM/TM)*(BN/TN)),shared);
++            persistent<Lanes,BM,BN,BK,TM,TN,Producer,Raster,Residency,Width>,Producer+Lanes*((BM/TM)*(BN/TN)),shared);
+     }
+     cudaError_t run(int M,int N,int K,float alpha,const float*A,const float*B,
+                     float beta,float*C,cudaStream_t stream=0)const {
+@@ -235,12 +236,12 @@
+         if(sm_count<=0||blocks_per_sm<=0)return cudaErrorInvalidConfiguration;
+         int mt=(M+BM-1)/BM,nt=(N+BN-1)/BN,tasks=mt*nt;
+         if constexpr(Raster) {
+-            using S=cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<4>;
++
+             // No-padding CUTLASS-style rasterization: nt is divisible by the chosen width.
+             tasks=mt*nt;
+         }
+         int blocks=std::min(sm_count*std::min(Residency,blocks_per_sm),(tasks+Lanes-1)/Lanes);
+-        persistent<Lanes,BM,BN,BK,TM,TN,Producer,Raster,Residency><<<blocks,Producer+Lanes*((BM/TM)*(BN/TN)),Lanes*2*(BM*(BK+4)+BK*BN)*sizeof(float),stream>>>
++        persistent<Lanes,BM,BN,BK,TM,TN,Producer,Raster,Residency,Width><<<blocks,Producer+Lanes*((BM/TM)*(BN/TN)),Lanes*2*(BM*(BK+4)+BK*BN)*sizeof(float),stream>>>
+             (M,N,K,alpha,A,B,beta,C,tasks);
+         return cudaGetLastError();
+     }

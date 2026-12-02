@@ -5,13 +5,51 @@
 #include <algorithm>
 #include "../cutlass_threadblock_swizzle.h"
 
+/*
+输出 tile 列表
+  ↓
+线性 task 映射到 (m,n)
+  ↓
+Producer 异步加载 A/B 到双缓冲共享内存
+  ↓
+具名屏障协调 Producer 和 Consumer
+  ↓
+Consumer 从共享内存读取数据并做局部 FP32 GEMM
+  ↓
+alpha*A*B + beta*C 写回全局显存
+*/
+
+/*
+最主要的特点是：
+
+按线程块 persistent 调度
+不是只启动一次就退出的普通 GEMM
+Producer 与 Consumer 角色固定
+每个 lane 独立做双缓冲流水
+每个线程负责规整的局部输出 tile
+没有使用 CTA-wide barrier 做 epilogue 同步
+*/
+
+/*
+对目前代码的核心问题：
+1.producer 和 consumer对于blackwell架构的显卡来说，是真正的硬件级别上的区别吗，就是有的thread天生就是producer, 有的天生就是consumer
+2.为什么不是只启动一次就退出的普通GEMM, 这段话的意思是这个代码不是只计算一次GEMM运算就退出吗，而是把所有的GEMM运算全部算完才退出吗？这个特性在代码里面怎么体现出来的
+*/
+
 // RTX SM120 SIMT adaptation of CUTLASS producer/consumer scheduling concepts.
 // Arithmetic is row-major FP32 FMA in increasing K order; microtiles are tuned.
 // This is not an SM90 TMA/WGMMA kernel or a CUTLASS library instantiation.
 namespace kernel7_ws_v2 {
-__device__ __forceinline__ void named_wait(int id,int count){asm volatile("bar.sync %0, %1;"::"r"(id),"r"(count):"memory");}
-__device__ __forceinline__ void named_arrive(int id,int count){asm volatile("bar.arrive %0, %1;"::"r"(id),"r"(count):"memory");}
-struct Tile { int m,n; bool valid; };
+__device__ __forceinline__ void named_wait(int id,int count){asm volatile("bar.sync %0, %1;"::"r"(id),"r"(count):"memory");}// PTX barrier操作
+__device__ __forceinline__ void named_arrive(int id,int count){asm volatile("bar.arrive %0, %1;"::"r"(id),"r"(count):"memory");} // PTX 把参数放入GPU寄存器操作？
+/*
+task：当前线程块处理的第几个逻辑 tile
+mt：M 方向的 tile 数量
+nt：N 方向的 tile 数量
+Raster：是否启用 Tile 交错排列
+valid = task < mt * nt;
+*/
+struct Tile { int m,n; bool valid; }; // M是tile  M's direction coordinate;n is N's direction coordinate
 template<bool Raster> __host__ __device__ inline Tile tile_coord(int task,int mt,int nt) {
     if constexpr(!Raster) return {task/nt, task%nt, task<mt*nt};
     else {
@@ -26,23 +64,45 @@ template<bool Raster> __host__ __device__ inline Tile tile_coord(int task,int mt
 
 // Tunable persistent SIMT producer/consumer pipeline. Configurations determine
 // the tile and consumer count; public plans preserve each schedule family.
+/*
+Lanes	每个threadblock同时处理多少个输出 tile
+BM, BN, BK	共享内存中的大 tile 尺寸
+TM, TN	单个thread负责的计算尺寸
+Producer	专门负责异步搬运的线程数
+Raster	是否启用 tile 坐标 swizzle
+Residency	每个 SM 最大驻留线程块倍数限制
+*/
 template<int Lanes,int BM,int BN,int BK,int TM,int TN,int Producer,bool Raster,int Residency=1>
 __global__ __launch_bounds__(Producer+Lanes*((BM/TM)*(BN/TN)),1)
 void persistent(int M,int N,int K,float alpha,const float* A,
                            const float* B,float beta,float* C,int tasks) {
-    constexpr int Consumers=(BM/TM)*(BN/TN);
-    static_assert(BM%TM==0 && BN%TN==0);
-    extern __shared__ __align__(16) unsigned char storage[];
-    auto sa=reinterpret_cast<float (*)[2][BM*(BK+4)]>(storage);
+    constexpr int Consumers=(BM/TM)*(BN/TN); // 这个直接算出来的应该是thread的个数（不考虑ceil floor区别的情况下）
+    //那这个也可以表示“每个线程块处理多少个 Consumer”吗？
+    static_assert(BM%TM==0 && BN%TN==0); // 检查整除，说明这个在代码中应该是已经设置好了，必须可以整除吗？
+    extern __shared__ __align__(16) unsigned char storage[];// __align__强制编译器将该数组的起始地址按 16 字节对齐
+    // sa等效于一个三维数组 float sa[N][2][BM*(BK+4)] 的首元素指针
+    auto sa=reinterpret_cast<float (*)[2][BM*(BK+4)]>(storage); // +4是属于padding, 环节bank conflict
     auto sb=reinterpret_cast<float (*)[2][BK*BN]>(storage+Lanes*2*BM*(BK+4)*sizeof(float));
-    const int mt=(M+BM-1)/BM,nt=(N+BN-1)/BN;
+    const int mt=(M+BM-1)/BM,nt=(N+BN-1)/BN; // 应该属于DIV_CEIL(M,BM);?
     const int kt=K/BK+(K%BK!=0);
+    // kt：K 方向需要多少个迭代阶段
+    // batches：计算当前线程块需要执行多少论
     const int batches=(tasks+Lanes-1)/Lanes;
-    const int iterations=(batches-1-int(blockIdx.x))/int(gridDim.x)+1;
-    if(threadIdx.x<Producer) {
+    const int iterations=(batches-1-int(blockIdx.x))/int(gridDim.x)+1;// 这个是在计算什么?
+    // 这是持久化调度：一个线程块可能处理多个线性的任务批次。这是什么意思？
+    if(threadIdx.x<Producer) {// 前Producer个thread都作为Producer
         int tid=threadIdx.x;
         // Ordered producer visits output lanes 0,1 for each K stage. Each lane
         // has its own two-slot ring and independent empty/filled phase barriers.
+        /*
+        batch
+            -> lane
+                -> k
+                    -> 加载 A tile
+                    -> 加载 B tile
+                    -> 发起具名屏障
+                    ?????????
+        */
         for(int iteration=0;iteration<iterations;iteration++) {
             int batch=blockIdx.x+iteration*gridDim.x;
             for(int k=0;k<kt;k++)for(int lane=0;lane<Lanes;lane++) {
@@ -54,6 +114,13 @@ void persistent(int M,int N,int K,float alpha,const float* A,
                     for(int p=tid*4;p<BM*BK;p+=Producer*4){
                         int row=tile.m*BM+p/BK,col=k*BK+p%BK;
                         bool valid=tile.valid&&row<M&&col+3<K;
+                        // __pipeline_memcpy_async 来源于：#include <cuda_pipeline_primitives.h>
+                        /*
+                        • 所属层级：它是 CUDA 设备端（Device-Callable）底层原语（Primitives）API 的一部分，
+                        专门用于在没有 ISO C++11 及以上标准兼容性的编译环境下，提供类似 C 语言风格的底层异步流水线接口。
+                        • 硬件映射：在支持 Ampere（计算能力 8.0）及更高架构的 GPU 上，
+                        它直接封装了硬件级的异步内存拷贝指令（LDGSTS，即绕过寄存器直接将全局内存 Global Memory 数据加载到共享内存 Shared Memory）。
+                        */
                         __pipeline_memcpy_async(&sa[lane][slot][(p/BK)*(BK+4)+p%BK], valid?A+size_t(row)*K+col:A,16, valid?0:16);
                     }
                 } else {
@@ -85,20 +152,21 @@ void persistent(int M,int N,int K,float alpha,const float* A,
         int total=iterations*kt;
         for(int seq=(total>2?total-2:0);seq<total;seq++)
             for(int lane=0;lane<Lanes;lane++){named_wait(2+lane*4+(seq&1)*2,Producer+Consumers);}
-    } else {
-        int lane=(int(threadIdx.x)-Producer)/Consumers;
-        int local=(int(threadIdx.x)-Producer)%Consumers;
+    } else {// 不是前Producers的thread都是consumer
+        int lane=(int(threadIdx.x)-Producer)/Consumers;// lane：该线程负责几个 lane 中的哪一个
+        int local=(int(threadIdx.x)-Producer)%Consumers;// local：线程在当前输出 tile 内的编号
         for(int iteration=0;iteration<iterations;iteration++) {
             int batch=blockIdx.x+iteration*gridDim.x;
             Tile tile=tile_coord<Raster>(batch*Lanes+lane,mt,nt);
             if(batch*Lanes+lane>=tasks)tile.valid=false;
-            float acc[TM][TN]={};
+            float acc[TM][TN]={};// acc：累加结果片段
             for(int k0=0;k0<kt;k0++) {
                 int seq=iteration*kt+k0,slot=seq&1;
                 named_wait(1+lane*4+slot*2,Producer+Consumers);
                 const int ty=local/(BN/TN);
                 const int tx=(local%(BN/TN))*(TN>=8?TN/2:TN);
                 float af[2][TM],bf[2][TN];
+                // af：A 的局部矩阵片段； bf：B 的局部矩阵片段
                 auto fragment=[&](int k,int slot){
                     #pragma unroll
                     for(int y=0;y<TM;y++)af[slot][y]=sa[lane][seq&1][(ty+y*(BM/TM))*(BK+4)+k];
