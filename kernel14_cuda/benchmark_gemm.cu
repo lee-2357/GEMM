@@ -78,7 +78,7 @@ double timing(F launch) {
 using Key = std::tuple<int, int, int>;
 struct Case { int m, n, k; std::string group; };
 
-std::vector<Case> cases(bool all) {
+std::vector<Case> cases(bool all, bool all_shapes) {
     if (std::getenv("METHOD_SMOKE"))
         return {{1, 1, 0, "smoke"}, {65, 33, 31, "smoke"}, {129, 257, 35, "smoke"},
                 {512, 8, 500000, "smoke"}, {256, 256, 4096, "smoke"}};
@@ -87,6 +87,17 @@ std::vector<Case> cases(bool all) {
     auto add = [&](int m, int n, int k, const char* group) {
         if (seen.emplace(m, n, k).second) result.push_back({m, n, k, group});
     };
+    if (all_shapes) {
+        auto add_shapes = [&](const auto& dataset, const char* group) {
+            seen.clear();
+            for (const auto& problem : dataset)
+                add(std::get<0>(problem), std::get<1>(problem), std::get<2>(problem), group);
+        };
+        add_shapes(training_set, "deepbench_training");
+        add_shapes(inference_server_set, "deepbench_server");
+        add_shapes(inference_device_set, "deepbench_device");
+        return result;
+    }
     for (int x : {1, 2, 7, 16, 31, 32, 63, 64, 127, 128, 129, 255, 256, 257,
                   511, 512, 513, 1024, 1025, 2048, 2049, 4096})
         add(x, x, x, "square");
@@ -123,16 +134,17 @@ void read_csv(const std::string& path, Parse parse) {
 
 int main(int argc, char** argv) {
     try {
-        bool all = false;
+        bool all = false, all_shapes = false;
         std::string output = "benchmark_results.csv", plan_file, baseline_file;
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
             if (arg == "--deepbench-all") all = true;
+            else if (arg == "--deepbench-shapes") all_shapes = true;
             else if (arg == "--csv" && i + 1 < argc) output = argv[++i];
             else if (arg == "--plan" && i + 1 < argc) plan_file = argv[++i];
             else if (arg == "--baseline" && i + 1 < argc) baseline_file = argv[++i];
             else throw std::runtime_error(
-                "Usage: benchmark_gemm [--deepbench-all] [--csv path] [--plan path] [--baseline path]");
+                "Usage: benchmark_gemm [--deepbench-all] [--deepbench-shapes] [--csv path] [--plan path] [--baseline path]");
         }
         std::map<Key, gemm14::Plan> overrides;
         read_csv(plan_file, [&](std::istream& row) {
@@ -173,7 +185,7 @@ int main(int argc, char** argv) {
         std::uniform_real_distribution<float> random(-1, 1);
         int failures = 0, index = 0, compared = 0, above_target = 0;
         double log_ratios = 0.0;
-        for (auto [m, n, k, group] : cases(all)) {
+        for (auto [m, n, k, group] : cases(all, all_shapes)) {
             const Key key{m, n, k};
             const size_t count = size_t(m) * n;
             std::vector<float> a(size_t(m) * k), b(size_t(k) * n), initial(count);

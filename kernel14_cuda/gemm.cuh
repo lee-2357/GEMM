@@ -96,8 +96,9 @@ __device__ __forceinline__ void store(float* c, float sum, float alpha, float be
 template<class S, bool Split>
 __global__ __launch_bounds__(S::threads) void tiled(
     Problem p, unsigned tiles_m, unsigned tiles_n, bool vector_a, bool vector_b) {
-    __shared__ __align__(16) float as[2][S::M * S::stride_a];
-    __shared__ __align__(16) float bs[2][S::K * S::N];
+    extern __shared__ __align__(16) float storage[];
+    auto as = reinterpret_cast<float (*)[S::M * S::stride_a]>(storage);
+    auto bs = reinterpret_cast<float (*)[S::K * S::N]>(storage + 2 * S::M * S::stride_a);
 
     // Group up to four M tiles so consecutive CTAs reuse B in L2.
     const unsigned group = blockIdx.x / (4 * tiles_n);
@@ -223,11 +224,18 @@ cudaError_t launch_tiled(const Problem& p, int parts, cudaStream_t stream) {
     const bool vector_a = (p.k & 3) == 0 && (reinterpret_cast<std::uintptr_t>(p.a) & 15) == 0;
     const bool vector_b = (p.n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(p.b) & 15) == 0;
     const dim3 grid(mt * nt, parts);
+    constexpr int shared_bytes = 2 * sizeof(float) * (S::M * S::stride_a + S::K * S::N);
+    if constexpr (shared_bytes > 48 * 1024) {
+        cudaError_t status = parts == 1
+            ? cudaFuncSetAttribute(tiled<S, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes)
+            : cudaFuncSetAttribute(tiled<S, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
+        if (status != cudaSuccess) return status;
+    }
     if (parts == 1) {
-        tiled<S, false><<<grid, S::threads, 0, stream>>>(p, mt, nt, vector_a, vector_b);
+        tiled<S, false><<<grid, S::threads, shared_bytes, stream>>>(p, mt, nt, vector_a, vector_b);
         return cudaGetLastError();
     }
-    tiled<S, true><<<grid, S::threads, 0, stream>>>(p, mt, nt, vector_a, vector_b);
+    tiled<S, true><<<grid, S::threads, shared_bytes, stream>>>(p, mt, nt, vector_a, vector_b);
     cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) return status;
 
