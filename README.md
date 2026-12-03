@@ -1,6 +1,6 @@
 # GEMM 方法、核心源码及 cuBLAS 实测对比
 
-更新：2026-12-02。本文整理现存源码与CSV，没有重新运行GPU测试。
+更新：2026-12-03。本文整理现存源码与 CSV，本次补充 kernel14 实现说明。
 
 ## 测试口径
 
@@ -30,9 +30,20 @@
 |kernel11|4warp WMMA、32×32输出tile，FP32输入转FP16，FP32累加，跨精度实验|[tensor11.cuh](kernel_11_tensorcore/tensor11.cuh)|
 |kernel12|沿用kernel9冻结配置，tiled路径直接cp.async搬到shared；A为4B，B对齐时16B，备用路径不变|[kernel12.cuh](kernel12/kernel12.cuh)|
 |kernel13|CUTLASS device::Gemm/GemmSplitKParallel，OpClassSimt，严格FP32，Stages=2；8种block/warp配置，cutlass_plan.csv冻结选型|[cutlass_gemm13.cuh](kernel13/cutlass_gemm13.cuh)|
+|kernel14|原生 CUDA C++ FP32 SIMT，CTA／warp／线程三级分块，异步加载双缓冲，按形状选择 tile 和 Split-K|[gemm.cuh](kernel14_cuda/gemm.cuh)|
 |cuBLASLt搜索|枚举algo/tile/stage，分别比较FP32和FAST_TF32；不是手工拆矩阵，多数小形状默认库更快|[benchmark.cu](cublas_tile_benchmark/benchmark.cu)|
 
 Cooperative：单输出lane内协作；Ping-Pong：两lane处理不同输出tile；组合：两lane各自内部协作；组合+Raster：再改变遍历顺序。这些是自写FP32 SIMT适配，不是Hopper原生TMA/WGMMA内核。双lane增加线程/shared/寄存器压力，可能spill；方法越多不保证更快。见[组合消融报告](kernel_7_changed/combination_validation_20261202/REPORT.md)。
+
+### kernel14 原生 CUDA FP32
+
+kernel14 面向 RTX 5060（`sm_120`），计算行主序 `C = alpha * A * B + beta * C`。GEMM 和归约由 CUDA C++ 实现，均使用 FP32，GEMM 不依赖 CUTLASS。
+
+- **计算分块**：CTA 负责一个输出 tile，warp 再划分子块，每线程用寄存器累加多个输出元素。相邻 CTA 按 M 方向分组，以复用 B tile。
+- **异步搬运**：共享内存双缓冲让下一块 A、B 的复制与当前块的 FMA 重叠。两路输入分别按对齐条件使用 16 字节或 4 字节异步复制，A 的共享内存行通过 padding 错开 bank。
+- **形状分派**：小问题使用直接计算路径，窄 N 使用专用 tile。Split-K 路径在各分片累加后启动独立归约 kernel，再统一应用 alpha、beta。
+
+核心代码见 [`kernel14_cuda/gemm.cuh`](kernel14_cuda/gemm.cuh)，基准与构建见 [`kernel14_cuda/benchmark_gemm.cu`](kernel14_cuda/benchmark_gemm.cu) 和 [`kernel14_cuda/build_and_run.ps1`](kernel14_cuda/build_and_run.ps1)。基准使用 cuBLAS 作对照，并支持读取 kernel13 的 CSV 计算逐尺寸性能比。默认配置为静态选型，是否达到 kernel13 的 90% 仍待 RTX 5060 实测。[复测方式](kernel14_cuda/README.md)
 
 ### gemm_methods_study 独立组合
 
