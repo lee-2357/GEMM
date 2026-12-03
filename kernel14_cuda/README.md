@@ -1,0 +1,30 @@
+# Kernel14 · 原生 CUDA FP32 GEMM
+
+面向 RTX 5060（`sm_120`）。`gemm.cuh` 的输入、累加和输出均为 FP32，采用 SIMT FMA。A、B、C 均为连续行主序设备缓冲区，C 原地更新为 `alpha * A * B + beta * C`。GEMM 和 Split-K 归约仅依赖 CUDA Runtime。基准程序另外链接 cuBLAS，作为数值及性能对照。
+
+## 实现
+
+| kernel13 的方法 | 本实现 |
+| --- | --- |
+| CTA、warp、线程分块 | 复用 8 组 CTA/warp 几何形状。每线程寄存器保存多个累加器，沿 K 做外积。warp 内交错分配输出行列。 |
+| `MmaPipelined` 双缓冲 | 自写两个共享内存 stage。通过 CUDA C++ 的 `__pipeline_memcpy_async` 预取下一块，计算当前块后等待复制并同步 CTA。A 和 B 分别判断是否可用 16 字节访问，否则用 4 字节访问。 |
+| SIMT 共享内存布局 | A 保留行主序，给共享内存行加 4 个 float 的 padding，错开同一 warp 内不同 A 行的 bank，同时让行首保持 16 字节对齐。B 保持连续。 |
+| Split-K 与 epilogue | 按 K tile 边界均分，部分结果写入独立的连续平面。最终 kernel 归约并应用 alpha/beta。分片数较大时沿分片维并行归约。 |
+| 按矩阵形状选型 | 小矩阵或很浅的 K 使用直接路径。窄 N 有三组专用 tile。通用路径让相邻 CTA 优先复用 B tile。可用 CSV 覆盖默认分块和分片数。 |
+
+对照源码是 kernel13 固定的 CUTLASS 提交 `5c179edeb3e2abd0dd1da18bd1aa88ee98e4f8ee`，主要对应 `default_mma_core_simt.h`、`mma_pipelined.h`、`gemm_splitk_parallel.h` 和 `reduce_split_k.h`。[CUTLASS 源码](https://github.com/NVIDIA/cutlass/tree/5c179edeb3e2abd0dd1da18bd1aa88ee98e4f8ee/include/cutlass) · [NVIDIA CUDA 异步复制文档](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)
+
+## 调用和复测
+
+调用 `gemm14::select_plan(M, N, K)` 获取默认计划。用 `workspace_bytes` 查询工作区大小，分配一次后调用 `launch`。可传入 CUDA stream。并发调用使用独立的 C 和工作区，或在同一 stream 中排队复用。工作区在计时之外分配，计时包含 Split-K 的两个 kernel。
+
+在原 RTX 5060 的 Windows CUDA/MSVC 环境中，从本目录运行。脚本沿用 kernel13 的 `-O3 -std=c++17 -arch=sm_120 -lineinfo`。基准启动时记录 CUDA Runtime、CUDA Driver API 和 cuBLAS 版本。
+
+```powershell
+.\build_and_run.ps1
+.\build_and_run.ps1 -Run -Baseline ..\kernel13\benchmark_results.csv
+```
+
+基准沿用 kernel13 的尺寸、随机种子、三组 alpha/beta、数值校验容差和稳态计时规则。CSV 的 `custom_over_kernel13` 为同尺寸下 kernel13 的耗时除以本实现的耗时。程序同时输出正 FLOP 匹配用例的几何平均和达 90% 的用例数。仓库中的 CSV 可用于初步对照。比较 90% 目标时，应将 `-Baseline` 指向同一台 GPU、同一套驱动和工具链下刚测出的 kernel13 CSV。
+
+`-Plan 路径` 可读取 `M,N,K,tile,parts` 行。tile 0–7 对应 kernel13 的 CTA/warp 形状，8–10 分别是 `32×8`、`32×16`、`64×16`，-1 选择直接路径。默认分块和分片数来自静态选型，尚未在 RTX 5060 上实测调优。
