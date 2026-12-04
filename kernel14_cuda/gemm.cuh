@@ -25,31 +25,33 @@ struct Problem {
     float alpha, beta;
 };
 
-template<int BM, int BN, int WM, int WN, int BK, int LN>
+inline constexpr int kTileDepth = 8;
+
+template<int BM, int BN, int WM, int WN, int LN>
 struct Shape {
-    static constexpr int M = BM, N = BN, K = BK;
+    static constexpr int M = BM, N = BN, K = kTileDepth;
     static constexpr int warp_m = WM, warp_n = WN;
     static constexpr int lanes_n = LN, lanes_m = 32 / LN;
     static constexpr int threads = BM / WM * (BN / WN) * 32;
     // Adding four floats preserves 16-byte copy alignment. At a fixed k,
     // successive lane rows access distinct banks for up to eight lane rows.
-    static constexpr int stride_a = BK + 4;
+    static constexpr int stride_a = K + 4;
     static_assert(BM % WM == 0 && BN % WN == 0);
     static_assert(WM % lanes_m == 0 && WN % LN == 0 && lanes_m <= 8);
 };
 
 #define GEMM14_SHAPES(X) \
-    X(0, 128, 128, 32, 64, 16, 8) \
-    X(1, 128,  64, 32, 32, 16, 8) \
-    X(2,  64, 128, 32, 32, 16, 8) \
-    X(3,  64,  64, 32, 32, 16, 8) \
-    X(4,  32,  64, 16, 32, 16, 8) \
-    X(5,  64,  32, 32, 16, 16, 4) \
-    X(6,  32,  32, 16, 16, 16, 8) \
-    X(7, 128, 256, 32, 64, 16, 8) \
-    X(8,  32,   8,  8,  8, 32, 8) \
-    X(9,  32,  16,  8, 16, 32, 8) \
-    X(10, 64,  16, 16, 16, 32, 8)
+    X(0, 128, 128, 32, 64, 8) \
+    X(1, 128,  64, 32, 32, 8) \
+    X(2,  64, 128, 32, 32, 8) \
+    X(3,  64,  64, 32, 32, 8) \
+    X(4,  32,  64, 16, 32, 8) \
+    X(5,  64,  32, 32, 16, 4) \
+    X(6,  32,  32, 16, 16, 8) \
+    X(7, 128, 256, 32, 64, 8) \
+    X(8,  32,   8,  8,  8, 8) \
+    X(9,  32,  16,  8, 16, 8) \
+    X(10, 64,  16, 16, 16, 8)
 
 inline unsigned blocks(size_t count, unsigned width) {
     return static_cast<unsigned>((count + width - 1) / width);
@@ -270,8 +272,7 @@ inline Plan select_plan(int m, int n, int k) {
 
 inline int effective_parts(Plan plan, int k) {
     if (plan.tile == -1 || k <= 0) return 1;
-    int tile_k = plan.tile >= 8 ? 32 : 16;
-    return std::min(plan.parts, (k - 1) / tile_k + 1);
+    return std::min(plan.parts, (k - 1) / detail::kTileDepth + 1);
 }
 
 // Returns zero for a non-split plan. SIZE_MAX signals an invalid/oversize request.
@@ -311,8 +312,8 @@ inline cudaError_t launch(
     if (needed && (!workspace || bytes < needed)) return cudaErrorInvalidValue;
     const int parts = effective_parts(plan, k);
     switch (plan.tile) {
-#define GEMM14_DISPATCH(ID, BM, BN, WM, WN, BK, LN) \
-        case ID: return detail::launch_tiled<detail::Shape<BM, BN, WM, WN, BK, LN>>(p, parts, stream);
+#define GEMM14_DISPATCH(ID, BM, BN, WM, WN, LN) \
+        case ID: return detail::launch_tiled<detail::Shape<BM, BN, WM, WN, LN>>(p, parts, stream);
         GEMM14_SHAPES(GEMM14_DISPATCH)
 #undef GEMM14_DISPATCH
         default: return cudaErrorInvalidValue;
