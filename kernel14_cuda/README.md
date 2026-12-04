@@ -47,12 +47,12 @@
   - 2. 通过 Array 封装 float4
     文件：mma_simt_tile_iterator.h（L210–L229）
     A 矩阵的 Iterator 中有如下代码：
-    、、、
+    ``` C++
     Array<Element, Policy::LaneMmaShape::kM> *dst_ptr =
     reinterpret_cast<
         Array<Element, Policy::LaneMmaShape::kM> *
     >(&frag);
-    、、、
+    ```
   - 3. 底层直接使用 PTX 实现向量化读取（最关键）
     文件：memory_sm75.h（L206–L248）
 
@@ -62,24 +62,140 @@
 
 
     内部使用：
-    、、、
+    ```C++
     uint4 v;
     asm volatile ("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];" :
         "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr));
-    、、、
+    ```
 
 
-对于上述 FP32 配置，这个类型就是：
-Array<float, 4>
+    对于上述 FP32 配置，这个类型就是：
+    Array<float, 4>
 
 
-它与 float4 保存的数据量相同，但并不意味着两者的类型和 Alignment 完全相同。
+    它与 float4 保存的数据量相同，但并不意味着两者的类型和 Alignment 完全相同。
 
-随后调用：
-arch::shared_load(dst_ptr[m + k * Iterations::kRow], ptr);
+    随后调用：
+    arch::shared_load(dst_ptr[m + k * Iterations::kRow], ptr);
+
+  - lane mapping的区别
+    1. CUTLASS 如何确定 Lane Mapping 参数
+    源码：default_mma_core_simt.h
+
+    首先，CUTLASS 根据 Warp Tile 的形状确定两个方向上的 Thread 数量。
+    ``` C++
+    template<typename WarpShape>
+    constexpr int simt_get_warp_threads_m() {
+        return (WarpShape::kM > WarpShape::kN) ? 8 : 4;
+    }
+    ```
+ 
+    最终形成的 MmaSimtPolicy 可以简化为：
+    ``` C++
+    using Policy = MmaSimtPolicy<
+        MatrixShape<4, 8>,
+        RowMajorInterleaved<2>,
+        GemmShape<4, 4, 1>
+    >;
+    ```
+ 
+    其中：
+    - MatrixShape<4, 8>：32 个 Lanes 的逻辑排列形状。
+    - RowMajorInterleaved<2>：Lane ID 的排列顺序。
+    - GemmShape<4, 4, 1>：每个 Lane 内部的基本计算子块形状。
+   
+    2. RowMajorInterleaved 是怎么映射 Lane ID 的？
+    源码：layout/matrix.h，L273–L297
+
+    CUTLASS 通过 inverse() 将一维 Lane ID 转换为二维 Lane Coordinate。
+
+    根据源码中的 inverse() 和 packed()，对于 RowMajorInterleaved<2>：
+    \[
+    stride=8\times2=16
+    \]
+
+    因此，源码中的映射逻辑可以简化为：
+    int lane_m = (lane_id / 16) * 2 + lane_id % 2;
+    int lane_n = (lane_id % 16) / 2;
+
+    3. LaneMmaShape 如何决定实际负责的矩阵元素？
+    源码：mma_simt_tile_iterator.h，L1179–L1224
+
+    CUTLASS 在 C 矩阵的 Iterator Constructor 中，通过 Lane Coordinate 与 LaneMmaShape 对应维度相乘，计算每个 Thread 的初始矩阵坐标。
+
+    等价代码如下：
+    int r0 = lane_m * LaneM;
+    int c0 = lane_n * LaneN;
 
 
-将 Shared Memory 中的数据读取到 Fragment 中。
+    对于 ID=0：
+    int r0 = lane_m * 4;
+    int c0 = lane_n * 4;
+
+
+    因此，每个 Lane 首先负责一个连续的 4×4 Subtile。
+
+    CUTLASS 还定义了 Iterations 和 Delta，分别表示每个方向上的 Subtile 数量和相邻 Subtile 的间隔。
+
+
+    代入 ID=0：
+    \[
+    Iterations_M=8/4=2
+    \]
+
+    \[
+    Iterations_N=8/4=2
+    \]
+  
+    \[
+    Delta_M=4\times4=16
+    \]
+
+    \[
+    Delta_N=8\times4=32
+    \]
+
+    因此，每个 Thread 负责四个 4×4 Subtiles，实际输出坐标为：
+    \[
+    \boxed{r=4lane_m+16i+u}
+    \]
+
+    \[
+    \boxed{c=4lane_n+32j+v}
+    \]
+
+    其中：
+    - i, j 取 0 或 1，表示 Subtile 编号。
+    - u, v 取 0、1、2、3，表示 Subtile 内部坐标。
+   
+      这样做可以尽可能的让数据的运算读取都是向量化的，提高instructions的发射效率。
+
+    可参考的cuda实现代码
+    ``` C++
+    const int lane = threadIdx.x % 32;
+
+// Lane Layout
+const int lane_m = (lane / 16) * 2 + lane % 2;
+const int lane_n = (lane % 16) / 2;
+
+// Initial Offset
+const int r0 = lane_m * 4;
+const int c0 = lane_n * 4;
+
+float accum[8][8] = {};
+
+#pragma unroll
+for (int i = 0; i < 8; ++i) {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+
+        int r = r0 + (i / 4) * 16 + i % 4;
+        int c = c0 + (j / 4) * 32 + j % 4;
+
+        // C[r][c] 对应 accum[i][j]
+    }
+}
+    ```
 
 ## 调用和复测
 
