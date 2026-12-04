@@ -43,6 +43,43 @@
 ### 重点关注
 - kernel14只有显式的CTA 级别：Shared Memory Tile 双缓冲。没有Warp 级别：Register Fragment 双缓冲。
 - kernel13把A在shared memory中使用了colmajor，而kernel14只采用了rowmajor，这个在读取As来计算out product的时候，kernel13的向量化指令效果更好（可能）
+  - kernel13在除了转知放置A矩阵以外，还采用了向量化读取
+  - 2. 通过 Array 封装 float4
+    文件：mma_simt_tile_iterator.h（L210–L229）
+    A 矩阵的 Iterator 中有如下代码：
+    、、、
+    Array<Element, Policy::LaneMmaShape::kM> *dst_ptr =
+    reinterpret_cast<
+        Array<Element, Policy::LaneMmaShape::kM> *
+    >(&frag);
+    、、、
+  - 3. 底层直接使用 PTX 实现向量化读取（最关键）
+    文件：memory_sm75.h（L206–L248）
+
+    CUTLASS 针对 16 Bytes 的读取定义了一个 Template Specialization：
+    template <typename AccessType>
+    struct shared_load_op<AccessType, 16>
+
+
+    内部使用：
+    、、、
+    uint4 v;
+    asm volatile ("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];" :
+        "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr));
+    、、、
+
+
+对于上述 FP32 配置，这个类型就是：
+Array<float, 4>
+
+
+它与 float4 保存的数据量相同，但并不意味着两者的类型和 Alignment 完全相同。
+
+随后调用：
+arch::shared_load(dst_ptr[m + k * Iterations::kRow], ptr);
+
+
+将 Shared Memory 中的数据读取到 Fragment 中。
 
 ## 调用和复测
 
