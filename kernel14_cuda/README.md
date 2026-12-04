@@ -40,6 +40,10 @@
 
 这些才是后续需要关注的区别。
 
+### 重点关注
+- kernel14只有显式的CTA 级别：Shared Memory Tile 双缓冲。没有Warp 级别：Register Fragment 双缓冲。
+- kernel13把A在shared memory中使用了colmajor，而kernel14只采用了rowmajor，这个在读取As来计算out product的时候，kernel13的向量化指令效果更好（可能）
+
 ## 调用和复测
 
 调用 `gemm14::select_plan(M, N, K)` 获取默认计划。用 `workspace_bytes` 查询工作区大小，分配一次后调用 `launch`。可传入 CUDA stream。并发调用使用独立的 C 和工作区，或在同一 stream 中排队复用。工作区在计时之外分配，计时包含 Split-K 的两个 kernel。
