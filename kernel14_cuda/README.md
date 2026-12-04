@@ -36,143 +36,139 @@
 
 真正需要重点分析的是这些优化之间能否很好地配合。
 
-两者的thread tile的分块策略上基本相同，在理论上的寄存器数据复用能力相近。但是，Thread Tile 大小相同，不代表实际的寄存器排列、Lane 映射和 FMA 指令调度相同。
+两者的 thread tile 的分块策略上基本相同，在理论上的寄存器数据复用能力相近。但是，Thread Tile 大小相同，不代表实际的寄存器排列、Lane 映射和 FMA 指令调度相同。
 
 这些才是后续需要关注的区别。
 
 ### 重点关注
-- kernel14只有显式的CTA 级别：Shared Memory Tile 双缓冲。没有Warp 级别：Register Fragment 双缓冲。
-- kernel13把A在shared memory中使用了colmajor，而kernel14只采用了rowmajor，这个在读取As来计算out product的时候，kernel13的向量化指令效果更好（可能）
-  - kernel13在除了转知放置A矩阵以外，还采用了向量化读取
-  - 2. 通过 Array 封装 float4
-    文件：mma_simt_tile_iterator.h（L210–L229）
-    A 矩阵的 Iterator 中有如下代码：
-    ``` C++
-    Array<Element, Policy::LaneMmaShape::kM> *dst_ptr =
-    reinterpret_cast<
-        Array<Element, Policy::LaneMmaShape::kM> *
-    >(&frag);
-    ```
-  - 3. 底层直接使用 PTX 实现向量化读取（最关键）
-    文件：memory_sm75.h（L206–L248）
 
-    CUTLASS 针对 16 Bytes 的读取定义了一个 Template Specialization：
-    template <typename AccessType>
-    struct shared_load_op<AccessType, 16>
+* **流水线层级差异：** Kernel14 只有显式的 CTA 级别 Shared Memory Tile 双缓冲，没有 Warp 级别的 Register Fragment 双缓冲。
+* **A 矩阵 Shared Memory 布局与向量化读取：** Kernel13 把 A 在 Shared Memory 中使用了 ColMajor，而 Kernel14 只采用了 RowMajor，这个在读取 As 来计算 outer product 的时候，Kernel13 的向量化指令效果更好（可能）：
+1. **通过 `Array` 封装 `float4**`（文件：`mma_simt_tile_iterator.h`，L210–L229）
+A 矩阵的 Iterator 中有如下代码：
+```cpp
+Array<Element, Policy::LaneMmaShape::kM> *dst_ptr =
+    reinterpret_cast<Array<Element, Policy::LaneMmaShape::kM> *>(&frag);
+
+```
 
 
-    内部使用：
-    ```C++
-    uint4 v;
-    asm volatile ("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];" :
-        "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr));
-    ```
+2. **底层直接使用 PTX 实现向量化读取（最关键）**（文件：`memory_sm75.h`，L206–L248）
+CUTLASS 针对 16 Bytes 的读取定义了一个 Template Specialization：
+```cpp
+template <typename AccessType>
+struct shared_load_op<AccessType, 16>
+
+```
 
 
-    对于上述 FP32 配置，这个类型就是：
-    Array<float, 4>
+内部使用：
+```cpp
+uint4 v;
+asm volatile ("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];" :
+    "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr));
+
+```
 
 
-    它与 float4 保存的数据量相同，但并不意味着两者的类型和 Alignment 完全相同。
+对于上述 FP32 配置，这个类型就是 `Array<float, 4>`。它与 `float4` 保存的数据量相同，但并不意味着两者的类型和 Alignment 完全相同。
+随后调用：
+```cpp
+arch::shared_load(dst_ptr[m + k * Iterations::kRow], ptr);
 
-    随后调用：
-    arch::shared_load(dst_ptr[m + k * Iterations::kRow], ptr);
-
-  - lane mapping的区别
-    1. CUTLASS 如何确定 Lane Mapping 参数
-    源码：default_mma_core_simt.h
-
-    首先，CUTLASS 根据 Warp Tile 的形状确定两个方向上的 Thread 数量。
-    ``` C++
-    template<typename WarpShape>
-    constexpr int simt_get_warp_threads_m() {
-        return (WarpShape::kM > WarpShape::kN) ? 8 : 4;
-    }
-    ```
- 
-    最终形成的 MmaSimtPolicy 可以简化为：
-    ``` C++
-    using Policy = MmaSimtPolicy<
-        MatrixShape<4, 8>,
-        RowMajorInterleaved<2>,
-        GemmShape<4, 4, 1>
-    >;
-    ```
- 
-    其中：
-    - MatrixShape<4, 8>：32 个 Lanes 的逻辑排列形状。
-    - RowMajorInterleaved<2>：Lane ID 的排列顺序。
-    - GemmShape<4, 4, 1>：每个 Lane 内部的基本计算子块形状。
-   
-    2. RowMajorInterleaved 是怎么映射 Lane ID 的？
-    源码：layout/matrix.h，L273–L297
-
-    CUTLASS 通过 inverse() 将一维 Lane ID 转换为二维 Lane Coordinate。
-
-    根据源码中的 inverse() 和 packed()，对于 RowMajorInterleaved<2>：
-    \[
-    stride=8\times2=16
-    \]
-
-    因此，源码中的映射逻辑可以简化为：
-    int lane_m = (lane_id / 16) * 2 + lane_id % 2;
-    int lane_n = (lane_id % 16) / 2;
-
-    3. LaneMmaShape 如何决定实际负责的矩阵元素？
-    源码：mma_simt_tile_iterator.h，L1179–L1224
-
-    CUTLASS 在 C 矩阵的 Iterator Constructor 中，通过 Lane Coordinate 与 LaneMmaShape 对应维度相乘，计算每个 Thread 的初始矩阵坐标。
-
-    等价代码如下：
-    int r0 = lane_m * LaneM;
-    int c0 = lane_n * LaneN;
+```
 
 
-    对于 ID=0：
-    int r0 = lane_m * 4;
-    int c0 = lane_n * 4;
 
 
-    因此，每个 Lane 首先负责一个连续的 4×4 Subtile。
+* **Lane Mapping 的区别：**
+1. **CUTLASS 如何确定 Lane Mapping 参数**（源码：`default_mma_core_simt.h`）
+首先，CUTLASS 根据 Warp Tile 的形状确定两个方向上的 Thread 数量：
+```cpp
+template<typename WarpShape>
+constexpr int simt_get_warp_threads_m() {
+    return (WarpShape::kM > WarpShape::kN) ? 8 : 4;
+}
 
-    CUTLASS 还定义了 Iterations 和 Delta，分别表示每个方向上的 Subtile 数量和相邻 Subtile 的间隔。
+```
 
 
-    代入 ID=0：
-    \[
-    Iterations_M=8/4=2
-    \]
+最终形成的 `MmaSimtPolicy` 可以简化为：
+```cpp
+using Policy = MmaSimtPolicy<
+    MatrixShape<4, 8>,
+    RowMajorInterleaved<2>,
+    GemmShape<4, 4, 1>
+>;
 
-    \[
-    Iterations_N=8/4=2
-    \]
-  
-    \[
-    Delta_M=4\times4=16
-    \]
+```
 
-    \[
-    Delta_N=8\times4=32
-    \]
 
-    因此，每个 Thread 负责四个 4×4 Subtiles，实际输出坐标为：
-    \[
-    \boxed{r=4lane_m+16i+u}
-    \]
+其中：
+* `MatrixShape<4, 8>`：32 个 Lanes 的逻辑排列形状。
+* `RowMajorInterleaved<2>`：Lane ID 的排列顺序。
+* `GemmShape<4, 4, 1>`：每个 Lane 内部的基本计算子块形状。
 
-    \[
-    \boxed{c=4lane_n+32j+v}
-    \]
 
-    其中：
-    - i, j 取 0 或 1，表示 Subtile 编号。
-    - u, v 取 0、1、2、3，表示 Subtile 内部坐标。
-   
-      这样做可以尽可能的让数据的运算读取都是向量化的，提高instructions的发射效率。
+2. **`RowMajorInterleaved` 是怎么映射 Lane ID 的？**（源码：`layout/matrix.h`，L273–L297）
+CUTLASS 通过 `inverse()` 将一维 Lane ID 转换为二维 Lane Coordinate。根据源码中的 `inverse()` 和 `packed()`，对于 `RowMajorInterleaved<2>`：
 
-    可参考的cuda实现代码
-    ``` C++
-    const int lane = threadIdx.x % 32;
+$$\text{stride} = 8 \times 2 = 16$$
+
+
+
+因此，源码中的映射逻辑可以简化为：
+```cpp
+int lane_m = (lane_id / 16) * 2 + lane_id % 2;
+int lane_n = (lane_id % 16) / 2;
+
+```
+
+
+3. **`LaneMmaShape` 如何决定实际负责的矩阵元素？**（源码：`mma_simt_tile_iterator.h`，L1179–L1224）
+CUTLASS 在 C 矩阵的 Iterator Constructor 中，通过 Lane Coordinate 与 `LaneMmaShape` 对应维度相乘，计算每个 Thread 的初始矩阵坐标。等价代码如下：
+```cpp
+int r0 = lane_m * LaneM;
+int c0 = lane_n * LaneN;
+
+```
+
+
+对于 ID=0：
+```cpp
+int r0 = lane_m * 4;
+int c0 = lane_n * 4;
+
+```
+
+
+因此，每个 Lane 首先负责一个连续的 $4 \times 4$ Subtile。CUTLASS 还定义了 `Iterations` 和 `Delta`，分别表示每个方向上的 Subtile 数量和相邻 Subtile 的间隔。代入 ID=0：
+
+$$\text{Iterations}_M = 8 / 4 = 2, \quad \text{Iterations}_N = 8 / 4 = 2$$
+
+
+$$\text{Delta}_M = 4 \times 4 = 16, \quad \text{Delta}_N = 8 \times 4 = 32$$
+
+
+
+因此，每个 Thread 负责四个 $4 \times 4$ Subtiles，实际输出坐标为：
+
+$$\boxed{r = 4 \cdot \text{lane}_m + 16i + u}$$
+
+
+$$\boxed{c = 4 \cdot \text{lane}_n + 32j + v}$$
+
+
+
+其中：
+* $i, j$ 取 `0` 或 `1`，表示 Subtile 编号。
+* $u, v$ 取 `0`、`1`、`2`、`3`，表示 Subtile 内部坐标。
+
+
+这样做可以尽可能地让数据的运算读取都是向量化的，提高 instructions 的发射效率。
+可参考的 CUDA 实现代码：
+```cpp
+const int lane = threadIdx.x % 32;
 
 // Lane Layout
 const int lane_m = (lane / 16) * 2 + lane % 2;
@@ -188,14 +184,18 @@ float accum[8][8] = {};
 for (int i = 0; i < 8; ++i) {
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-
         int r = r0 + (i / 4) * 16 + i % 4;
         int c = c0 + (j / 4) * 32 + j % 4;
 
         // C[r][c] 对应 accum[i][j]
     }
 }
-    ```
+
+```
+
+
+
+
 
 ## 调用和复测
 
@@ -206,6 +206,7 @@ for (int i = 0; i < 8; ++i) {
 ```powershell
 .\build_and_run.ps1
 .\build_and_run.ps1 -Run -Baseline ..\kernel13\benchmark_results.csv
+
 ```
 
 基准沿用 kernel13 的尺寸、随机种子、三组 alpha/beta、数值校验容差和稳态计时规则。CSV 的 `custom_over_kernel13` 为同尺寸下 kernel13 的耗时除以本实现的耗时。程序同时输出正 FLOP 匹配用例的几何平均和达 90% 的用例数。仓库中的 CSV 可用于初步对照。比较 90% 目标时，应将 `-Baseline` 指向同一台 GPU、同一套驱动和工具链下刚测出的 kernel13 CSV。
