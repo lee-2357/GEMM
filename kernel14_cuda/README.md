@@ -14,6 +14,27 @@
 
 对照源码是 kernel13 固定的 CUTLASS 提交 `5c179edeb3e2abd0dd1da18bd1aa88ee98e4f8ee`，主要对应 `default_mma_core_simt.h`、`mma_pipelined.h`、`gemm_splitk_parallel.h` 和 `reduce_split_k.h`。[CUTLASS 源码](https://github.com/NVIDIA/cutlass/tree/5c179edeb3e2abd0dd1da18bd1aa88ee98e4f8ee/include/cutlass) · [NVIDIA CUDA 异步复制文档](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)
 
+## 2. 整体优化策略对比
+
+| 优化方向 | Kernel13（CUTLASS） | Kernel14（手写 CUDA） |
+| --- | --- | --- |
+| **CTA Tile** | 8 种配置 | 11 种配置，前 8 种复用 Kernel13 |
+| **Warp Tile** | 模板化分块 | 手动分块 |
+| **Thread Tile** | CUTLASS SIMT Policy | 手动 Lane 映射 |
+| **K Tile** | 8 | 16 / 32 |
+| **Register Blocking** | 支持 | 支持 |
+| **Shared Memory Double Buffer** | 支持 | 支持 |
+| **Register Double Buffer** | 显式实现 | 未显式实现 |
+| **Global → Shared** | 经过寄存器中转 | 异步拷贝 |
+| **Shared Memory Layout** | A 转置布局、Padding | A 行主序、Padding |
+| **CTA Swizzle** | 默认 Identity Swizzle | 4 个 M Tile 分组 |
+| **Epilogue** | Shared Memory 重排 | 寄存器直接写回 |
+| **Split-K** | CUTLASS 并行归约 | 自定义并行归约 |
+| **参数选择** | Benchmark Autotuning | 默认启发式规则，也支持传入 Plan |
+
+其中，Kernel14 并非所有优化都落后于 Kernel13。例如，它使用了异步数据拷贝、自定义 CTA Swizzle，并且增加了针对窄矩阵的分块配置。
+
+真正需要重点分析的是这些优化之间能否很好地配合。
 
 ## 调用和复测
 
