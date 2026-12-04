@@ -36,6 +36,10 @@
 
 真正需要重点分析的是这些优化之间能否很好地配合。
 
+两者的thread tile的分块策略上基本相同，在理论上的寄存器数据复用能力相近。但是，Thread Tile 大小相同，不代表实际的寄存器排列、Lane 映射和 FMA 指令调度相同。
+
+这些才是后续需要关注的区别。
+
 ## 调用和复测
 
 调用 `gemm14::select_plan(M, N, K)` 获取默认计划。用 `workspace_bytes` 查询工作区大小，分配一次后调用 `launch`。可传入 CUDA stream。并发调用使用独立的 C 和工作区，或在同一 stream 中排队复用。工作区在计时之外分配，计时包含 Split-K 的两个 kernel。
