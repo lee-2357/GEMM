@@ -25,31 +25,33 @@ struct Problem {
     float alpha, beta;
 };
 
-template<int BM, int BN, int WM, int WN, int BK, int LN>
+inline constexpr int kTileDepth = 8;
+
+template<int BM, int BN, int WM, int WN, int LN>
 struct Shape {
-    static constexpr int M = BM, N = BN, K = BK;
+    static constexpr int M = BM, N = BN, K = kTileDepth;
     static constexpr int warp_m = WM, warp_n = WN;
     static constexpr int lanes_n = LN, lanes_m = 32 / LN;
     static constexpr int threads = BM / WM * (BN / WN) * 32;
     // Adding four floats preserves 16-byte copy alignment. At a fixed k,
     // successive lane rows access distinct banks for up to eight lane rows.
-    static constexpr int stride_a = BK + 4;
+    static constexpr int stride_a = K + 4;
     static_assert(BM % WM == 0 && BN % WN == 0);
     static_assert(WM % lanes_m == 0 && WN % LN == 0 && lanes_m <= 8);
 };
 
 #define GEMM14_SHAPES(X) \
-    X(0, 128, 128, 32, 64, 16, 8) \
-    X(1, 128,  64, 32, 32, 16, 8) \
-    X(2,  64, 128, 32, 32, 16, 8) \
-    X(3,  64,  64, 32, 32, 16, 8) \
-    X(4,  32,  64, 16, 32, 16, 8) \
-    X(5,  64,  32, 32, 16, 16, 4) \
-    X(6,  32,  32, 16, 16, 16, 8) \
-    X(7, 128, 256, 32, 64, 16, 8) \
-    X(8,  32,   8,  8,  8, 32, 8) \
-    X(9,  32,  16,  8, 16, 32, 8) \
-    X(10, 64,  16, 16, 16, 32, 8)
+    X(0, 128, 128, 32, 64, 8) \
+    X(1, 128,  64, 32, 32, 8) \
+    X(2,  64, 128, 32, 32, 8) \
+    X(3,  64,  64, 32, 32, 8) \
+    X(4,  32,  64, 16, 32, 8) \
+    X(5,  64,  32, 32, 16, 4) \
+    X(6,  32,  32, 16, 16, 8) \
+    X(7, 128, 256, 32, 64, 8) \
+    X(8,  32,   8,  8,  8, 8) \
+    X(9,  32,  16,  8, 16, 8) \
+    X(10, 64,  16, 16, 16, 8)
 
 inline unsigned blocks(size_t count, unsigned width) {
     return static_cast<unsigned>((count + width - 1) / width);
@@ -96,8 +98,9 @@ __device__ __forceinline__ void store(float* c, float sum, float alpha, float be
 template<class S, bool Split>
 __global__ __launch_bounds__(S::threads) void tiled(
     Problem p, unsigned tiles_m, unsigned tiles_n, bool vector_a, bool vector_b) {
-    __shared__ __align__(16) float as[2][S::M * S::stride_a];
-    __shared__ __align__(16) float bs[2][S::K * S::N];
+    extern __shared__ __align__(16) float storage[];
+    auto as = reinterpret_cast<float (*)[S::M * S::stride_a]>(storage);
+    auto bs = reinterpret_cast<float (*)[S::K * S::N]>(storage + 2 * S::M * S::stride_a);
 
     // Group up to four M tiles so consecutive CTAs reuse B in L2.
     const unsigned group = blockIdx.x / (4 * tiles_n);
@@ -223,11 +226,18 @@ cudaError_t launch_tiled(const Problem& p, int parts, cudaStream_t stream) {
     const bool vector_a = (p.k & 3) == 0 && (reinterpret_cast<std::uintptr_t>(p.a) & 15) == 0;
     const bool vector_b = (p.n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(p.b) & 15) == 0;
     const dim3 grid(mt * nt, parts);
+    constexpr int shared_bytes = 2 * sizeof(float) * (S::M * S::stride_a + S::K * S::N);
+    if constexpr (shared_bytes > 48 * 1024) {
+        cudaError_t status = parts == 1
+            ? cudaFuncSetAttribute(tiled<S, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes)
+            : cudaFuncSetAttribute(tiled<S, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
+        if (status != cudaSuccess) return status;
+    }
     if (parts == 1) {
-        tiled<S, false><<<grid, S::threads, 0, stream>>>(p, mt, nt, vector_a, vector_b);
+        tiled<S, false><<<grid, S::threads, shared_bytes, stream>>>(p, mt, nt, vector_a, vector_b);
         return cudaGetLastError();
     }
-    tiled<S, true><<<grid, S::threads, 0, stream>>>(p, mt, nt, vector_a, vector_b);
+    tiled<S, true><<<grid, S::threads, shared_bytes, stream>>>(p, mt, nt, vector_a, vector_b);
     cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) return status;
 
@@ -262,8 +272,7 @@ inline Plan select_plan(int m, int n, int k) {
 
 inline int effective_parts(Plan plan, int k) {
     if (plan.tile == -1 || k <= 0) return 1;
-    int tile_k = plan.tile >= 8 ? 32 : 16;
-    return std::min(plan.parts, (k - 1) / tile_k + 1);
+    return std::min(plan.parts, (k - 1) / detail::kTileDepth + 1);
 }
 
 // Returns zero for a non-split plan. SIZE_MAX signals an invalid/oversize request.
@@ -303,8 +312,8 @@ inline cudaError_t launch(
     if (needed && (!workspace || bytes < needed)) return cudaErrorInvalidValue;
     const int parts = effective_parts(plan, k);
     switch (plan.tile) {
-#define GEMM14_DISPATCH(ID, BM, BN, WM, WN, BK, LN) \
-        case ID: return detail::launch_tiled<detail::Shape<BM, BN, WM, WN, BK, LN>>(p, parts, stream);
+#define GEMM14_DISPATCH(ID, BM, BN, WM, WN, LN) \
+        case ID: return detail::launch_tiled<detail::Shape<BM, BN, WM, WN, LN>>(p, parts, stream);
         GEMM14_SHAPES(GEMM14_DISPATCH)
 #undef GEMM14_DISPATCH
         default: return cudaErrorInvalidValue;
