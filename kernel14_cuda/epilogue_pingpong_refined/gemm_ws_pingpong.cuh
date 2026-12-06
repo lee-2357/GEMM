@@ -1,0 +1,744 @@
+#pragma once
+
+#include <cuda_runtime.h>
+#include <cuda_pipeline.h>
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+namespace gemm14_ws_pingpong {
+
+struct Plan {
+    int tile;
+    int parts;
+};
+
+namespace detail {
+
+struct Problem {
+    int m, n, k;
+    const float* a;
+    const float* b;
+    float* c;
+    float* workspace;
+    float alpha, beta;
+};
+
+// Pure CUDA C++ SM90+/SM120 hardware barrier & dynamic register reconfiguration primitives
+// modeled after CUTLASS arch/barrier.h, arch/reg_reconfig.h, and pipeline/sm90_pipeline.hpp.
+__device__ __forceinline__ uint32_t smem_ptr_u32(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t arrive_count) {
+    const uint32_t addr = smem_ptr_u32(bar);
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(addr), "r"(arrive_count) : "memory");
+}
+
+__device__ __forceinline__ void fence_mbar_init() {
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
+    const uint32_t addr = smem_ptr_u32(bar);
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(addr) : "memory");
+}
+
+__device__ __forceinline__ void cp_async_mbar_arrive(uint64_t* bar) {
+    const uint32_t addr = smem_ptr_u32(bar);
+    asm volatile("cp.async.mbarrier.arrive.shared::cta.b64 [%0];\n" :: "r"(addr) : "memory");
+}
+
+__device__ __forceinline__ void mbar_wait(uint64_t* bar, uint32_t phase) {
+    const uint32_t addr = smem_ptr_u32(bar);
+    const uint32_t ticks = 0x989680;
+    asm volatile(
+        "{\n\t"
+        ".reg .pred P1;\n\t"
+        "LAB_WAIT:\n\t"
+        "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1, %2;\n\t"
+        "@P1 bra DONE;\n\t"
+        "bra LAB_WAIT;\n\t"
+        "DONE:\n\t"
+        "}\n"
+        :: "r"(addr), "r"(phase), "r"(ticks) : "memory");
+}
+
+template<uint32_t RegCount>
+__device__ __forceinline__ void wg_reg_dec() {
+#if defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM90_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" :: "n"(RegCount));
+#endif
+}
+
+template<uint32_t RegCount>
+__device__ __forceinline__ void wg_reg_inc() {
+#if defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM90_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(RegCount));
+#endif
+}
+
+// Circular pipeline state tracking (stage index + parity phase), matching CUTLASS PipelineState.
+template<int Stages>
+struct PipeState {
+    int stage;
+    uint32_t phase;
+
+    __device__ __forceinline__ void step() {
+        ++stage;
+        if (stage == Stages) {
+            stage = 0;
+            phase ^= 1u;
+        }
+    }
+};
+
+// OrderedSequenceBarrier<1, 2> modeled after CUTLASS sm90_pipeline.hpp:
+// Orders Consumer 0 and Consumer 1 through their Epilogue phases while allowing
+// their staggered Mainloops to saturate all 4 SM warp schedulers (8 active math warps).
+struct EpilogueOrderBarrier {
+    uint64_t* bars;  // [2 consumer groups]
+    int group_id;
+    uint32_t phase;
+
+    __device__ __forceinline__ EpilogueOrderBarrier(uint64_t* bar_storage, int gid)
+        : bars(bar_storage), group_id(gid), phase(gid == 0 ? 1u : 0u) {}
+
+    __device__ __forceinline__ void wait() {
+        mbar_wait(&bars[group_id], phase);
+    }
+
+    __device__ __forceinline__ void arrive() {
+        mbar_arrive(&bars[group_id ^ 1]);
+        phase ^= 1u;
+    }
+};
+
+// Per-Consumer-WarpGroup tile shape (each Consumer WG has 4 warps = 128 threads).
+// Total CTA threads = 384 (1 Producer WG + 2 Ping-Pong Consumer WGs).
+template<int BM, int BN, int WM, int WN, int BK, int StagesPerPipe_, int CtasPerSm_, uint32_t ProdRegs_, uint32_t ConsRegs_>
+struct Shape {
+    static constexpr int M = BM, N = BN, K = BK;
+    static constexpr int warp_m = WM, warp_n = WN;
+    static constexpr int warps_m = BM / WM, warps_n = BN / WN;
+    static constexpr int wg_threads = 128;
+    static constexpr int cta_threads = 384;
+    static constexpr int stages = StagesPerPipe_;  // Per consumer pipeline (total = 2 * stages)
+    static constexpr int ctas_per_sm = CtasPerSm_;
+    static constexpr uint32_t prod_regs = ProdRegs_;
+    static constexpr uint32_t cons_regs = ConsRegs_;
+
+    static constexpr int lanes_m = WM > WN ? 8 : 4;
+    static constexpr int lanes_n = 32 / lanes_m;
+    static constexpr int rows_per_lane = WM / lanes_m;
+    static constexpr int cols_per_lane = WN / lanes_n;
+    static constexpr int subtile_m = rows_per_lane < 4 ? rows_per_lane : 4;
+    static constexpr int subtile_n = cols_per_lane < 4 ? cols_per_lane : 4;
+    static constexpr int stride_a = BM + 4;
+    static constexpr int stage_a_floats = BK * stride_a;
+    static constexpr int stage_b_floats = BK * BN;
+    static constexpr int stage_floats = stage_a_floats + stage_b_floats;
+    static constexpr int pipe_floats = stages * stage_floats;
+
+    static_assert(warps_m * warps_n == 4, "Each Consumer WG must have exactly 4 warps (128 threads).");
+    static_assert(BM % WM == 0 && BN % WN == 0);
+    static_assert(WM % lanes_m == 0 && WN % lanes_n == 0 && lanes_m <= 8);
+    static_assert(rows_per_lane % subtile_m == 0 && cols_per_lane % subtile_n == 0);
+};
+
+// Zero-spill per-Consumer-WG tile table:
+//   Large tiles (ID 0, 2, 7): 64x128 per Consumer WG (RM=8, RN=8 = 64 accum/thread, 0 spills);
+//     a Ping-Pong pair of Consumer0 + Consumer1 computes 128x128 across adjacent M-tiles sharing B in L2!
+//   ID 1: 128x64 per Consumer WG (RM=8, RN=8 = 64 accum/thread, 0 spills).
+//   Small/skinny tiles (ID 3..6, 8..10): 2 persistent CTAs/SM for high latency hiding & occupancy.
+#define GEMM14_WSPP_SHAPES(X) \
+    X(0,   64, 128, 32, 64, 16, 3, 1, 72, 168) \
+    X(1,  128,  64, 64, 32, 16, 3, 1, 72, 168) \
+    X(2,   64, 128, 32, 64, 16, 3, 1, 72, 168) \
+    X(3,   64,  64, 32, 32, 16, 3, 1, 72, 168) \
+    X(4,   32,  64, 16, 32, 16, 2, 2, 64,  88) \
+    X(5,   64,  32, 32, 16, 16, 2, 2, 64,  88) \
+    X(6,   32,  32, 16, 16, 16, 2, 2, 64,  88) \
+    X(7,   64, 128, 32, 64, 16, 3, 1, 72, 168) \
+    X(8,   32,   8,  8,  8, 32, 2, 2, 64,  88) \
+    X(9,   32,  16,  8, 16, 32, 2, 2, 64,  88) \
+    X(10,  64,  16, 16, 16, 32, 2, 2, 64,  88)
+
+inline unsigned blocks(size_t count, unsigned width) {
+    return static_cast<unsigned>((count + width - 1) / width);
+}
+
+inline int cached_sm_count() {
+    static int count = []() {
+        int dev = 0, sms = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        return sms > 0 ? sms : 26;
+    }();
+    return count;
+}
+
+template<int Bytes>
+__device__ __forceinline__ void copy_async(float* dst, const float* src, bool valid) {
+    __pipeline_memcpy_async(dst, src, Bytes, valid ? 0 : Bytes);
+}
+
+template<class S>
+__device__ __forceinline__ void producer_stage_a_fast4(
+    const Problem& p, float* tile, size_t origin, size_t k0, int tid) {
+    constexpr int elements = S::M * S::K;
+    constexpr int batch = S::wg_threads * 4;
+    constexpr int iters = (elements + batch - 1) / batch;
+    float4 vals[iters];
+    // Issue all LDG.128 loads in parallel before transposing into SMEM so global latencies overlap.
+    #pragma unroll
+    for (int it = 0; it < iters; ++it) {
+        const int i = it * batch + tid * 4;
+        if (elements % batch == 0 || i < elements) {
+            const int r = i / S::K, c = i % S::K;
+            vals[it] = *reinterpret_cast<const float4*>(p.a + (origin + r) * p.k + k0 + c);
+        }
+    }
+    #pragma unroll
+    for (int it = 0; it < iters; ++it) {
+        const int i = it * batch + tid * 4;
+        if (elements % batch == 0 || i < elements) {
+            const int r = i / S::K, c = i % S::K;
+            tile[(c + 0) * S::stride_a + r] = vals[it].x;
+            tile[(c + 1) * S::stride_a + r] = vals[it].y;
+            tile[(c + 2) * S::stride_a + r] = vals[it].z;
+            tile[(c + 3) * S::stride_a + r] = vals[it].w;
+        }
+    }
+}
+
+template<class S>
+__device__ __forceinline__ void producer_stage_b_fast4(
+    const Problem& p, float* tile, size_t origin, size_t k0, int tid) {
+    constexpr int elements = S::K * S::N;
+    constexpr int batch = S::wg_threads * 4;
+    #pragma unroll
+    for (int base = 0; base < elements; base += batch) {
+        const int i = base + tid * 4;
+        if (elements % batch != 0 && i >= elements) continue;
+        const int r = i / S::N, c = i % S::N;
+        __pipeline_memcpy_async(tile + i, p.b + (k0 + r) * p.n + origin + c, 16);
+    }
+}
+
+template<class S>
+__device__ __forceinline__ void producer_stage_b_fast1(
+    const Problem& p, float* tile, size_t origin, size_t k0, int tid) {
+    constexpr int elements = S::K * S::N;
+    constexpr int batch = S::wg_threads;
+    #pragma unroll
+    for (int base = 0; base < elements; base += batch) {
+        const int i = base + tid;
+        if (elements % batch != 0 && i >= elements) continue;
+        const int r = i / S::N, c = i % S::N;
+        __pipeline_memcpy_async(tile + i, p.b + (k0 + r) * p.n + origin + c, 4);
+    }
+}
+
+template<class S, int Width>
+__device__ __forceinline__ void producer_stage_a(
+    const Problem& p, float* tile, size_t origin, size_t k0, size_t end, bool interior, int tid) {
+    constexpr int elements = S::M * S::K;
+    constexpr int batch = S::wg_threads * Width;
+    if constexpr (Width == 4) {
+        constexpr int iters = (elements + batch - 1) / batch;
+        float4 vals[iters];
+        #pragma unroll
+        for (int it = 0; it < iters; ++it) {
+            const int i = it * batch + tid * 4;
+            if (elements % batch == 0 || i < elements) {
+                const int r = i / S::K, c = i % S::K;
+                const bool valid = interior || (origin + r < size_t(p.m) && k0 + c < end);
+                vals[it] = valid ? *reinterpret_cast<const float4*>(p.a + (origin + r) * p.k + k0 + c) : float4{0, 0, 0, 0};
+            }
+        }
+        #pragma unroll
+        for (int it = 0; it < iters; ++it) {
+            const int i = it * batch + tid * 4;
+            if (elements % batch == 0 || i < elements) {
+                const int r = i / S::K, c = i % S::K;
+                tile[(c + 0) * S::stride_a + r] = vals[it].x;
+                tile[(c + 1) * S::stride_a + r] = vals[it].y;
+                tile[(c + 2) * S::stride_a + r] = vals[it].z;
+                tile[(c + 3) * S::stride_a + r] = vals[it].w;
+            }
+        }
+    } else {
+        #pragma unroll 1
+        for (int base = 0; base < elements; base += batch) {
+            const int i = base + tid;
+            if (elements % batch != 0 && i >= elements) continue;
+            const int r = i / S::K, c = i % S::K;
+            const bool valid = interior || (origin + r < size_t(p.m) && k0 + c < end);
+            tile[c * S::stride_a + r] = valid ? p.a[(origin + r) * p.k + k0 + c] : 0.0f;
+        }
+    }
+}
+
+template<class S, int Width>
+__device__ __forceinline__ void producer_stage_b(
+    const Problem& p, float* tile, size_t origin, size_t k0, size_t end, bool interior, int tid) {
+    constexpr int elements = S::K * S::N;
+    constexpr int batch = S::wg_threads * Width;
+    #pragma unroll 1
+    for (int base = 0; base < elements; base += batch) {
+        const int i = base + tid * Width;
+        if (elements % batch != 0 && i >= elements) continue;
+        const int r = i / S::N, c = i % S::N;
+        const bool valid = interior || (k0 + r < end && origin + c < size_t(p.n));
+        const float* src = valid ? p.b + (k0 + r) * p.n + origin + c : p.b;
+        copy_async<Width * sizeof(float)>(tile + i, src, valid);
+    }
+}
+
+template<int Width>
+__device__ __forceinline__ void load_shared_vec(const float* ptr, float* fragment) {
+    const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(ptr));
+    if constexpr (Width == 4) {
+        asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+                     : "=f"(fragment[0]), "=f"(fragment[1]), "=f"(fragment[2]), "=f"(fragment[3])
+                     : "r"(address));
+    } else if constexpr (Width == 2) {
+        asm volatile("ld.shared.v2.b32 {%0, %1}, [%2];"
+                     : "=f"(fragment[0]), "=f"(fragment[1]) : "r"(address));
+    } else {
+        static_assert(Width == 1);
+        fragment[0] = *ptr;
+    }
+}
+
+__device__ __forceinline__ void store(float* c, float sum, float alpha, float beta) {
+    *c = beta == 0.0f ? alpha * sum : fmaf(alpha, sum, beta * *c);
+}
+
+struct WorkDesc {
+    unsigned row_u;
+    unsigned col_u;
+    unsigned begin_u;
+    unsigned end_u;
+    unsigned k_steps;
+    unsigned split_id;
+    bool full_tile;
+};
+
+template<class S, bool Split>
+__device__ __forceinline__ WorkDesc decode_work(
+    const Problem& p, size_t work_id, unsigned tiles_m, unsigned tiles_n, unsigned parts, unsigned k_tiles) {
+    const size_t tiles_mn = size_t(tiles_m) * tiles_n;
+    const unsigned split_id = Split ? static_cast<unsigned>(work_id / tiles_mn) : 0u;
+    const unsigned tile_id = Split ? static_cast<unsigned>(work_id % tiles_mn) : static_cast<unsigned>(work_id);
+
+    // 2D swizzle grouping up to 4 M-tiles per N-column so paired Consumer0/Consumer1 share B in L2.
+    const unsigned group = tile_id / (4 * tiles_n);
+    const unsigned first_m = group * 4;
+    const unsigned remaining_m = tiles_m - first_m;
+    const unsigned height = remaining_m < 4 ? remaining_m : 4;
+    const unsigned in_group = tile_id - group * (4 * tiles_n);
+    const unsigned row_u = (first_m + in_group % height) * S::M;
+    const unsigned col_u = (in_group / height) * S::N;
+
+    const unsigned begin_u = Split ? static_cast<unsigned>((size_t(k_tiles) * split_id / parts) * S::K) : 0u;
+    const size_t boundary = Split ? (size_t(k_tiles) * (split_id + 1) / parts) * S::K : size_t(p.k);
+    const unsigned end_u = static_cast<unsigned>(boundary < size_t(p.k) ? boundary : size_t(p.k));
+    const unsigned k_steps = end_u > begin_u ? (end_u - begin_u + S::K - 1) / S::K : 0u;
+    const bool full_tile = (row_u + S::M <= unsigned(p.m)) && (col_u + S::N <= unsigned(p.n));
+    return {row_u, col_u, begin_u, end_u, k_steps, split_id, full_tile};
+}
+
+// Keep Consumer mainloop cleanly isolated so ptxas holds accum[RM][RN] + double-buffered fragments
+// strictly in registers with zero spills.
+template<class S>
+__device__ __forceinline__ void consumer_mainloop(
+    const float* pipe_base,
+    uint64_t* full_bars,
+    uint64_t* empty_bars,
+    PipeState<S::stages>& cons_state,
+    unsigned k_steps,
+    int r0, int c0,
+    float (&accum)[S::rows_per_lane][S::cols_per_lane]) {
+    constexpr int RM = S::rows_per_lane;
+    constexpr int RN = S::cols_per_lane;
+    auto row_offset = [](int i) {
+        return (i / S::subtile_m) * S::lanes_m * S::subtile_m + i % S::subtile_m;
+    };
+    auto col_offset = [](int j) {
+        return (j / S::subtile_n) * S::lanes_n * S::subtile_n + j % S::subtile_n;
+    };
+
+    for (unsigned step = 0; step < k_steps; ++step) {
+        const int slot = cons_state.stage;
+        mbar_wait(&full_bars[slot], cons_state.phase);
+
+        const float* as_slot = pipe_base + size_t(slot) * S::stage_floats;
+        const float* bs_slot = as_slot + S::stage_a_floats;
+
+        float a_fragments[2][RM], b_fragments[2][RN];
+        auto load_fragment = [&](int k, float* av, float* bv) {
+            #pragma unroll
+            for (int i = 0; i < RM; i += S::subtile_m) {
+                load_shared_vec<S::subtile_m>(as_slot + k * S::stride_a + r0 + row_offset(i), av + i);
+            }
+            #pragma unroll
+            for (int j = 0; j < RN; j += S::subtile_n) {
+                load_shared_vec<S::subtile_n>(bs_slot + k * S::N + c0 + col_offset(j), bv + j);
+            }
+        };
+
+        load_fragment(0, a_fragments[0], b_fragments[0]);
+        #pragma unroll
+        for (int k = 0; k < S::K; ++k) {
+            const int current = k & 1;
+            if (k + 1 < S::K)
+                load_fragment(k + 1, a_fragments[current ^ 1], b_fragments[current ^ 1]);
+            const float* av = a_fragments[current];
+            const float* bv = b_fragments[current];
+            #pragma unroll
+            for (int i = 0; i < RM; ++i) {
+                #pragma unroll
+                for (int j = 0; j < RN; ++j)
+                    accum[i][j] = fmaf(av[i], bv[j], accum[i][j]);
+            }
+        }
+
+        mbar_arrive(&empty_bars[slot]);
+        cons_state.step();
+    }
+}
+
+template<class S, bool Split>
+__global__ __launch_bounds__(S::cta_threads, S::ctas_per_sm) void ws_pingpong_kernel(
+    Problem p, unsigned tiles_m, unsigned tiles_n, unsigned parts,
+    bool vector_a, bool vector_b) {
+    extern __shared__ __align__(128) unsigned char smem_raw[];
+
+    // Dual independent circular pipelines (Pipe0 -> Consumer0, Pipe1 -> Consumer1):
+    //   1. Pipe0 tensor storage: [S::stages][A + B]
+    //   2. Pipe1 tensor storage: [S::stages][A + B]
+    //   3. Hardware mbarriers: full0, empty0, full1, empty1, epi_order[2]
+    float* pipe0_base = reinterpret_cast<float*>(smem_raw);
+    float* pipe1_base = pipe0_base + S::pipe_floats;
+    const size_t bar_offset = ((size_t(2) * S::pipe_floats * sizeof(float) + 15) & ~size_t(15));
+    uint64_t* full0 = reinterpret_cast<uint64_t*>(smem_raw + bar_offset);
+    uint64_t* empty0 = full0 + S::stages;
+    uint64_t* full1 = empty0 + S::stages;
+    uint64_t* empty1 = full1 + S::stages;
+    uint64_t* epi_order_bars = empty1 + S::stages;
+
+    if (threadIdx.x == 0) {
+        #pragma unroll
+        for (int s = 0; s < S::stages; ++s) {
+            mbar_init(&full0[s], S::wg_threads);
+            mbar_init(&empty0[s], S::wg_threads);
+            mbar_init(&full1[s], S::wg_threads);
+            mbar_init(&empty1[s], S::wg_threads);
+        }
+        mbar_init(&epi_order_bars[0], S::wg_threads);
+        mbar_init(&epi_order_bars[1], S::wg_threads);
+        fence_mbar_init();
+    }
+    __syncthreads();
+
+    const size_t total_work = size_t(tiles_m) * tiles_n * parts;
+    const unsigned k_tiles = (unsigned(p.k) + S::K - 1) / S::K;
+    const bool paired = total_work >= size_t(2) * gridDim.x;
+
+    auto get_work_id = [&](unsigned local_idx) -> size_t {
+        if (paired) return (size_t(local_idx >> 1) * gridDim.x + blockIdx.x) * 2 + (local_idx & 1u);
+        return size_t(local_idx) * gridDim.x + blockIdx.x;
+    };
+
+    const int wg_id = threadIdx.x / S::wg_threads;
+    const int wg_tid = threadIdx.x % S::wg_threads;
+
+    if (wg_id == 0) {
+        // ==================== PRODUCER WARP GROUP ====================
+        wg_reg_dec<S::prod_regs>();
+
+        PipeState<S::stages> pstate0{0, 1u};
+        PipeState<S::stages> pstate1{0, 1u};
+
+        #pragma unroll 1
+        for (unsigned pair_iter = 0; ; ++pair_iter) {
+            const size_t wid0 = get_work_id(2u * pair_iter);
+            if (wid0 >= total_work) break;
+            const WorkDesc w0 = decode_work<S, Split>(p, wid0, tiles_m, tiles_n, parts, k_tiles);
+
+            const size_t wid1 = get_work_id(2u * pair_iter + 1u);
+            const bool has1 = (wid1 < total_work);
+            const WorkDesc w1 = has1 ? decode_work<S, Split>(p, wid1, tiles_m, tiles_n, parts, k_tiles) : WorkDesc{};
+
+            // Single-call-site Staggered Ping-Pong Producer loop (zero register spills):
+            // Leads Consumer 0 by up to S::stages K-tiles, then alternates Pipe0/Pipe1
+            // so both Consumers run concurrently in steady state while staggering Epilogues.
+            const unsigned lead = has1 ? (w0.k_steps < unsigned(S::stages) ? w0.k_steps : unsigned(S::stages)) : w0.k_steps;
+            const unsigned total_pushes = w0.k_steps + (has1 ? w1.k_steps : 0u);
+            unsigned s0 = 0u, s1 = 0u;
+
+            #pragma unroll 1
+            for (unsigned step = 0; step < total_pushes; ++step) {
+                bool pick0;
+                if (!has1 || s1 >= w1.k_steps) pick0 = true;
+                else if (s0 >= w0.k_steps) pick0 = false;
+                else if (s0 < lead) pick0 = true;
+                else pick0 = ((s0 - lead) <= s1);
+
+                float* pipe_base = pick0 ? pipe0_base : pipe1_base;
+                uint64_t* full_b = pick0 ? full0 : full1;
+                uint64_t* empty_b = pick0 ? empty0 : empty1;
+                PipeState<S::stages>& st = pick0 ? pstate0 : pstate1;
+                const WorkDesc& w = pick0 ? w0 : w1;
+                const unsigned ks = pick0 ? s0++ : s1++;
+                const unsigned k0 = w.begin_u + ks * S::K;
+
+                const int slot = st.stage;
+                mbar_wait(&empty_b[slot], st.phase);
+                float* as_slot = pipe_base + size_t(slot) * S::stage_floats;
+                float* bs_slot = as_slot + S::stage_a_floats;
+                const bool interior = w.full_tile && (k0 + S::K <= w.end_u);
+                if (interior) {
+                    if (vector_b)
+                        producer_stage_b_fast4<S>(p, bs_slot, w.col_u, k0, wg_tid);
+                    else
+                        producer_stage_b_fast1<S>(p, bs_slot, w.col_u, k0, wg_tid);
+                    cp_async_mbar_arrive(&full_b[slot]);
+                    if (vector_a)
+                        producer_stage_a_fast4<S>(p, as_slot, w.row_u, k0, wg_tid);
+                    else
+                        producer_stage_a<S, 1>(p, as_slot, w.row_u, k0, w.end_u, true, wg_tid);
+                    mbar_arrive(&full_b[slot]);
+                } else {
+                    if (vector_b)
+                        producer_stage_b<S, 4>(p, bs_slot, w.col_u, k0, w.end_u, false, wg_tid);
+                    else
+                        producer_stage_b<S, 1>(p, bs_slot, w.col_u, k0, w.end_u, false, wg_tid);
+                    cp_async_mbar_arrive(&full_b[slot]);
+                    if (vector_a)
+                        producer_stage_a<S, 4>(p, as_slot, w.row_u, k0, w.end_u, false, wg_tid);
+                    else
+                        producer_stage_a<S, 1>(p, as_slot, w.row_u, k0, w.end_u, false, wg_tid);
+                    mbar_arrive(&full_b[slot]);
+                }
+                st.step();
+            }
+        }
+    } else {
+        // ==================== CONSUMER WARP GROUPS (0 & 1) ====================
+        wg_reg_inc<S::cons_regs>();
+
+        const int consumer_id = wg_id - 1;
+        EpilogueOrderBarrier epi_order(epi_order_bars, consumer_id);
+        float* my_pipe = consumer_id == 0 ? pipe0_base : pipe1_base;
+        uint64_t* my_full = consumer_id == 0 ? full0 : full1;
+        uint64_t* my_empty = consumer_id == 0 ? empty0 : empty1;
+        PipeState<S::stages> cons_state{0, 0u};
+
+        const int warp = wg_tid / 32;
+        const int lane = wg_tid % 32;
+        constexpr int interleave = 2;
+        constexpr int lane_stride = S::lanes_n * interleave;
+        const int lane_m = (lane / lane_stride) * interleave + lane % interleave;
+        const int lane_n = (lane % lane_stride) / interleave;
+        constexpr int RM = S::rows_per_lane, RN = S::cols_per_lane;
+        const int r0 = (warp / S::warps_n) * S::warp_m + lane_m * S::subtile_m;
+        const int c0 = (warp % S::warps_n) * S::warp_n + lane_n * S::subtile_n;
+        auto row_offset = [](int i) {
+            return (i / S::subtile_m) * S::lanes_m * S::subtile_m + i % S::subtile_m;
+        };
+        auto col_offset = [](int j) {
+            return (j / S::subtile_n) * S::lanes_n * S::subtile_n + j % S::subtile_n;
+        };
+
+        for (unsigned local_idx = static_cast<unsigned>(consumer_id); ; local_idx += 2u) {
+            const size_t work_id = get_work_id(local_idx);
+            if (work_id >= total_work) break;
+
+            unsigned k_steps;
+            if constexpr (Split) {
+                const size_t tiles_mn = size_t(tiles_m) * tiles_n;
+                const unsigned split_id = static_cast<unsigned>(work_id / tiles_mn);
+                const unsigned begin_u = static_cast<unsigned>((size_t(k_tiles) * split_id / parts) * S::K);
+                const size_t boundary = (size_t(k_tiles) * (split_id + 1) / parts) * S::K;
+                const unsigned end_u = static_cast<unsigned>(boundary < size_t(p.k) ? boundary : size_t(p.k));
+                k_steps = end_u > begin_u ? (end_u - begin_u + S::K - 1) / S::K : 0u;
+            } else {
+                k_steps = k_tiles;
+            }
+
+            float accum[RM][RN] = {};
+            consumer_mainloop<S>(my_pipe, my_full, my_empty, cons_state, k_steps, r0, c0, accum);
+
+            // Ordered Epilogue (baseline direct scalar epilogue) overlapping with peer Consumer's Math.
+            epi_order.wait();
+
+            const WorkDesc w = decode_work<S, Split>(p, work_id, tiles_m, tiles_n, parts, k_tiles);
+            float* out = p.c;
+            if constexpr (Split)
+                out = p.workspace + size_t(w.split_id) * p.m * p.n;
+
+            #pragma unroll
+            for (int i = 0; i < RM; ++i) {
+                const size_t r = size_t(w.row_u) + r0 + row_offset(i);
+                #pragma unroll
+                for (int j = 0; j < RN; ++j) {
+                    const size_t c = size_t(w.col_u) + c0 + col_offset(j);
+                    if (w.full_tile || (r < size_t(p.m) && c < size_t(p.n))) {
+                        float* dst = out + r * p.n + c;
+                        if constexpr (Split) *dst = accum[i][j];
+                        else store(dst, accum[i][j], p.alpha, p.beta);
+                    }
+                }
+            }
+
+            epi_order.arrive();
+        }
+    }
+}
+
+static __global__ void direct(Problem p, size_t count) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    if (p.k == 0 || p.alpha == 0.0f) {
+        if (p.beta == 0.0f) p.c[i] = 0.0f;
+        else if (p.beta != 1.0f) p.c[i] *= p.beta;
+        return;
+    }
+    size_t r = i / p.n, c = i % p.n;
+    float sum = 0.0f;
+    for (int k = 0; k < p.k; ++k)
+        sum = fmaf(p.a[r * p.k + k], p.b[size_t(k) * p.n + c], sum);
+    store(p.c + i, sum, p.alpha, p.beta);
+}
+
+template<int Groups>
+__global__ void reduce(Problem p, size_t count, int parts) {
+    constexpr int columns = Groups == 1 ? 256 : 32;
+    __shared__ float sums[Groups][columns];
+    size_t i = size_t(blockIdx.x) * columns + threadIdx.x;
+    float sum = 0.0f;
+    if (i < count) {
+        for (int part = threadIdx.y; part < parts; part += Groups)
+            sum += p.workspace[size_t(part) * count + i];
+    }
+    if constexpr (Groups > 1) {
+        sums[threadIdx.y][threadIdx.x] = sum;
+        __syncthreads();
+        if (threadIdx.y != 0) return;
+        #pragma unroll
+        for (int g = 1; g < Groups; ++g) sum += sums[g][threadIdx.x];
+    }
+    if (i < count) store(p.c + i, sum, p.alpha, p.beta);
+}
+
+template<class S>
+cudaError_t launch_tiled(const Problem& p, int parts, cudaStream_t stream) {
+    const unsigned mt = blocks(p.m, S::M), nt = blocks(p.n, S::N);
+    const size_t count = size_t(p.m) * p.n;
+    const bool vector_a = (p.k & 3) == 0 && (reinterpret_cast<std::uintptr_t>(p.a) & 15) == 0;
+    const bool vector_b = (p.n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(p.b) & 15) == 0;
+    const size_t total_work = size_t(mt) * nt * parts;
+    const unsigned max_ctas = static_cast<unsigned>(cached_sm_count() * S::ctas_per_sm);
+    const unsigned grid_x = static_cast<unsigned>(std::min<size_t>(total_work, max_ctas));
+
+    constexpr size_t bar_offset = ((size_t(2) * S::pipe_floats * sizeof(float) + 15) & ~size_t(15));
+    constexpr int shared_bytes = static_cast<int>(bar_offset + (4 * S::stages + 2) * sizeof(uint64_t));
+
+    if constexpr (shared_bytes > 48 * 1024) {
+        cudaError_t status = parts == 1
+            ? cudaFuncSetAttribute(ws_pingpong_kernel<S, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes)
+            : cudaFuncSetAttribute(ws_pingpong_kernel<S, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
+        if (status != cudaSuccess) return status;
+    }
+
+    if (parts == 1) {
+        ws_pingpong_kernel<S, false><<<grid_x, S::cta_threads, shared_bytes, stream>>>(
+            p, mt, nt, 1u, vector_a, vector_b);
+        return cudaGetLastError();
+    }
+    ws_pingpong_kernel<S, true><<<grid_x, S::cta_threads, shared_bytes, stream>>>(
+        p, mt, nt, static_cast<unsigned>(parts), vector_a, vector_b);
+    cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+
+    if (parts >= 32)
+        reduce<8><<<blocks(count, 32), dim3(32, 8), 0, stream>>>(p, count, parts);
+    else
+        reduce<1><<<blocks(count, 256), 256, 0, stream>>>(p, count, parts);
+    return cudaGetLastError();
+}
+
+}  // namespace detail
+
+inline Plan select_plan(int m, int n, int k) {
+    if (m <= 0 || n <= 0 || k <= 8 ||
+        (size_t(m) * n <= 1024 && k <= 64) ||
+        ((m == 1 || n == 1) && k <= 512)) return {-1, 1};
+
+    if (n <= 8 && k >= 256) return {8, k >= 16384 ? 256 : 8};
+    if (n <= 16 && k >= 256) {
+        if (k >= 16384) return {9, 128};
+        return {10, m < 4096 ? 8 : 4};
+    }
+    if (n <= 32) return {5, k >= 512 ? 4 : 1};
+    if (m <= 64) return {4, k >= 1024 ? 4 : 1};
+    if (n <= 64) return {1, k >= 512 ? 4 : 1};
+    if (m <= 256 && n <= 256) return {6, k >= 512 ? 4 : 1};
+    if (m <= 256 || n <= 256) return {2, k >= 512 ? 4 : 1};
+    if (m >= 1536 && n >= 1536 && k >= 512) return {7, 1};
+    return {0, 1};
+}
+
+inline int effective_parts(Plan plan, int k) {
+    if (plan.tile == -1 || k <= 0) return 1;
+    int tile_k = plan.tile >= 8 ? 32 : 16;
+    return std::min(plan.parts, (k - 1) / tile_k + 1);
+}
+
+inline size_t workspace_bytes(int m, int n, int k, Plan plan) {
+    constexpr size_t limit = std::numeric_limits<size_t>::max();
+    if (m < 0 || n < 0 || k < 0 || plan.parts < 1 || plan.parts > 65535 ||
+        plan.tile < -1 || plan.tile > 10) return limit;
+    int parts = effective_parts(plan, k);
+    if (parts == 1 || m == 0 || n == 0) return 0;
+    const size_t count = size_t(m) * n;
+    return count <= (limit / sizeof(float)) / parts ? count * parts * sizeof(float) : limit;
+}
+
+inline cudaError_t launch(
+    int m, int n, int k, float alpha, const float* a, const float* b,
+    float beta, float* c, float* workspace, size_t bytes, Plan plan,
+    cudaStream_t stream = nullptr) {
+    const size_t needed = workspace_bytes(m, n, k, plan);
+    if (needed == std::numeric_limits<size_t>::max()) return cudaErrorInvalidValue;
+    if (m == 0 || n == 0) return cudaSuccess;
+    const size_t count = size_t(m) * n;
+    if (!c || count > size_t(2147483647) * 32) return cudaErrorInvalidValue;
+    const detail::Problem p{m, n, k, a, b, c, workspace, alpha, beta};
+    if (k == 0 || alpha == 0.0f) {
+        if (beta == 1.0f) return cudaSuccess;
+        detail::direct<<<detail::blocks(count, 256), 256, 0, stream>>>(p, count);
+        return cudaGetLastError();
+    }
+    if (!a || !b) return cudaErrorInvalidValue;
+    if (plan.tile == -1) {
+        detail::direct<<<detail::blocks(count, 256), 256, 0, stream>>>(p, count);
+        return cudaGetLastError();
+    }
+    if (needed && (!workspace || bytes < needed)) return cudaErrorInvalidValue;
+    const int parts = effective_parts(plan, k);
+    switch (plan.tile) {
+#define GEMM14_WSPP_DISPATCH(ID, BM, BN, WM, WN, BK, ST, CPS, PR, CR) \
+        case ID: return detail::launch_tiled<detail::Shape<BM, BN, WM, WN, BK, ST, CPS, PR, CR>>(p, parts, stream);
+        GEMM14_WSPP_SHAPES(GEMM14_WSPP_DISPATCH)
+#undef GEMM14_WSPP_DISPATCH
+        default: return cudaErrorInvalidValue;
+    }
+}
+
+#undef GEMM14_WSPP_SHAPES
+}  // namespace gemm14_ws_pingpong
