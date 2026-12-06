@@ -1,0 +1,54 @@
+=== [Exp 1A] Hardware Runtime Occupancy Query (RTX 5060 Laptop SM 12.0) ===
+Tile | Base Tile (thr, smem) -> CTAs/SM (math warps) | Epi Tile -> CTAs/SM (math warps) | WSPP Tile -> CTAs/SM (math/total warps) | Both Tile -> CTAs/SM (math/total warps)
+T0  (NoSpl) | 128x128 (256t, 32.5KB) -> 2 CTA (16 mw) | 32.5KB -> 2 CTA (16 mw) |  64x128 (73.6KB) -> 1 CTA ( 8/12 w) | 91.6KB -> 1 CTA ( 8/12 w)
+T1  (Split) | 128x64  (256t, 24.5KB) -> 2 CTA (16 mw) | 24.5KB -> 2 CTA (16 mw) | 128x64  (73.6KB) -> 1 CTA ( 8/12 w) | 83.6KB -> 1 CTA ( 8/12 w)
+T2  (Split) |  64x128 (256t, 24.5KB) -> 2 CTA (16 mw) | 24.5KB -> 2 CTA (16 mw) |  64x128 (73.6KB) -> 1 CTA ( 8/12 w) | 91.6KB -> 1 CTA ( 8/12 w)
+T4  (Split) |  32x64  (128t, 12.5KB) -> 5 CTA (20 mw) | 12.5KB -> 3 CTA (12 mw) |  32x64  (25.1KB) -> 2 CTA (16/24 w) | 35.1KB -> 2 CTA (16/24 w)
+T5  (Split) |  64x32  (128t, 12.5KB) -> 4 CTA (16 mw) | 12.5KB -> 3 CTA (12 mw) |  64x32  (25.1KB) -> 2 CTA (16/24 w) | 37.1KB -> 2 CTA (16/24 w)
+T7  (NoSpl) | 128x256 (512t, 48.5KB) -> 1 CTA (16 mw) | 48.5KB -> 1 CTA (16 mw) |  64x128 (73.6KB) -> 1 CTA ( 8/12 w) | 91.6KB -> 1 CTA ( 8/12 w)
+T8  (Split) |  32x8   (128t, 11.0KB) -> 5 CTA (20 mw) | 11.0KB -> 3 CTA (12 mw) |  32x8   (22.1KB) -> 2 CTA (16/24 w) | 24.1KB -> 2 CTA (16/24 w)
+T9  (Split) |  32x16  (128t, 13.0KB) -> 6 CTA (24 mw) | 13.0KB -> 3 CTA (12 mw) |  32x16  (26.1KB) -> 2 CTA (16/24 w) | 28.1KB -> 2 CTA (16/24 w)
+T10 (Split) |  64x16  (128t, 21.0KB) -> 3 CTA (12 mw) | 21.0KB -> 2 CTA ( 8 mw) |  64x16  (42.1KB) -> 2 CTA (16/24 w) | 46.1KB -> 2 CTA (16/24 w)
+
+=== [Exp 1B] Epilogue Launch-Bounds Occupancy & Unaligned/Tiny-N Bypass Verification ===
+    35x1500x2048 (T4  p=4) | base= 2719.3 | orig_epi= 2488.9 (0.915x) | occ_fixed_epi= 2503.4 (0.921x)
+    35x8457x2048 (T4  p=4) | base= 2500.2 | orig_epi= 2078.7 (0.831x) | occ_fixed_epi= 2464.6 (0.986x)
+  2560x  32x2560 (T5  p=4) | base= 4611.9 | orig_epi= 4042.0 (0.876x) | occ_fixed_epi= 4195.6 (0.910x)
+  3072x  32x1024 (T5  p=4) | base= 4336.3 | orig_epi= 4199.7 (0.969x) | occ_fixed_epi= 4430.2 (1.022x)
+  4608x   4x1536 (T8  p=8) | base=  667.6 | orig_epi=  593.2 (0.889x) | occ_fixed_epi=  656.5 (0.983x)
+  4608x   2x1536 (T8  p=8) | base=  285.6 | orig_epi=  268.1 (0.939x) | occ_fixed_epi=  298.4 (1.045x)
+  3072x  16x1024 (T10 p=8) | base= 2624.0 | orig_epi= 2450.5 (0.934x) | occ_fixed_epi= 2669.8 (1.017x)
+
+=== [Exp 2] WS Ping-Pong Decoupled M/N Boundary (M=35) & 512-Row Swizzle (GroupM=8) ===
+  M=35 Boundary   35x1500x2048 | base= 2633.7 | orig_wspp= 2318.1 (0.880x) | decoupled_b_wspp= 1995.8 (0.758x, +-13.9% over wspp)
+  M=35 Boundary   35x8457x2048 | base= 2574.5 | orig_wspp= 1748.3 (0.679x) | decoupled_b_wspp= 2002.6 (0.778x, +14.5% over wspp)
+  M=35 Boundary   35x8457x4096 | base= 2553.6 | orig_wspp= 1811.3 (0.709x) | decoupled_b_wspp= 1995.8 (0.782x, +10.2% over wspp)
+  L2 Swizzle    2048x 7000x2048 | base(128x256,512r)= 8683.1 | wspp(64x128,256r)= 8928.2 (1.028x) | wspp_512r= 8917.2 (1.027x)
+  L2 Swizzle    3072x24000x1024 | base(128x256,512r)= 9001.2 | wspp(64x128,256r)= 9096.2 (1.011x) | wspp_512r= 9136.5 (1.015x)
+  L2 Swizzle    6144x24000x2048 | base(128x256,512r)= 9240.0 | wspp(64x128,256r)= 9029.4 (0.977x) | wspp_512r= 9334.3 (1.010x)
+  L2 Swizzle    7680x24000x2560 | base(128x256,512r)= 9344.8 | wspp(64x128,256r)= 9052.5 (0.969x) | wspp_512r= 9313.7 (0.997x)
+
+=== [Exp 3] Pure SMEM/L1 Cache Carveout Isolation on ws_pingpong<64,128> ===
+  1024x6000x2560 | wspp@73.6KB= 8371.8 | wspp@91.7KB(dummy)= 8288.9 (-0.99%) | both@91.7KB(STG.128)= 8412.5 (+0.49% vs wspp73)
+  5124x1500x2560 | wspp@73.6KB= 8675.8 | wspp@91.7KB(dummy)= 8652.6 (-0.27%) | both@91.7KB(STG.128)= 8562.3 (-1.31% vs wspp73)
+  2560x7000x2560 | wspp@73.6KB= 8588.9 | wspp@91.7KB(dummy)= 8633.8 (+0.52%) | both@91.7KB(STG.128)= 8688.2 (+1.16% vs wspp73)
+  4224x1500x 176 | wspp@73.6KB= 7268.6 | wspp@91.7KB(dummy)= 7339.7 (+0.98%) | both@91.7KB(STG.128)= 8069.0 (+11.01% vs wspp73)
+  3072x1500x 128 | wspp@73.6KB= 6577.6 | wspp@91.7KB(dummy)= 6382.5 (-2.96%) | both@91.7KB(STG.128)= 8127.0 (+23.56% vs wspp73)
+
+=== [Exp 4] Controlled Wave-Quantization Sweep (N=1536, K=1536, Tile 0) ===
+  M= 256 (w_work= 48, pairs/CTA=0.92, pair_wave_eff= 92.3%) | base= 7495.8 | epi=0.994x | wspp=1.283x | both=1.193x
+  M= 384 (w_work= 72, pairs/CTA=1.38, pair_wave_eff= 69.2%) | base= 6472.0 | epi=1.084x | wspp=1.040x | both=1.030x
+  M= 512 (w_work= 96, pairs/CTA=1.85, pair_wave_eff= 92.3%) | base= 8298.3 | epi=1.130x | wspp=1.072x | both=1.103x
+  M= 640 (w_work=120, pairs/CTA=2.31, pair_wave_eff= 76.9%) | base= 7100.3 | epi=0.982x | wspp=1.053x | both=1.063x
+  M= 768 (w_work=144, pairs/CTA=2.77, pair_wave_eff= 92.3%) | base= 8345.1 | epi=1.016x | wspp=1.107x | both=1.093x
+  M= 896 (w_work=168, pairs/CTA=3.23, pair_wave_eff= 80.8%) | base= 7882.1 | epi=0.994x | wspp=0.996x | both=0.986x
+  M=1024 (w_work=192, pairs/CTA=3.69, pair_wave_eff= 92.3%) | base= 8829.6 | epi=1.073x | wspp=1.019x | both=1.074x
+  M=1280 (w_work=240, pairs/CTA=4.62, pair_wave_eff= 92.3%) | base= 8564.0 | epi=1.050x | wspp=1.053x | both=1.045x
+  M=1408 (w_work=264, pairs/CTA=5.08, pair_wave_eff= 84.6%) | base= 8199.8 | epi=1.015x | wspp=1.013x | both=0.995x
+
+=== [Exp 5] Split-K Synergy Decomposition (Mainloop + Workspace STG.128 + reduce_vec4) ===
+  3072x128x1024 (T2  p=4) | base= 6758.1 | epi=0.996x | wspp=1.026x | both=1.197x (expected_mult=1.022x)
+  2048x 16x2048 (T10 p=8) | base= 2709.1 | epi=1.030x | wspp=1.310x | both=1.200x (expected_mult=1.349x)
+  4608x 16x1536 (T10 p=4) | base= 3319.2 | epi=0.869x | wspp=0.982x | both=0.914x (expected_mult=0.853x)
+  3072x 64x1024 (T1  p=4) | base= 6241.2 | epi=1.111x | wspp=0.929x | both=1.118x (expected_mult=1.032x)
+  1024x 32x 512 (T5  p=4) | base= 1706.8 | epi=0.795x | wspp=0.912x | both=0.895x (expected_mult=0.725x)
