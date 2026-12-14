@@ -1,0 +1,52 @@
+=== SASS Static Instruction & Resource Analysis (sm_120a) ===
+
+Kernel                                     | Regs | Spill | Total |  FFMA | Tensor | TMA | LDGSTS |  LDG | LDS.128 | LDS.32 |  STS | LDL/STL |  FFMA%
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+gemm_sq_tma::coop_dp_64x128_bk16_s7_b0     |  168 |     0 |  1184 |   512 |      0 |  16 |      0 |    0 |      48 |      0 |    0 |       0 |  43.2%
+gemm_sq_tma::coop_sk_64x128_bk16_s7_b0     |  168 |     0 |  2768 |  1024 |      0 |  30 |      0 |    9 |      96 |      0 |    0 |       0 |  37.0%
+gemm_sq_tma::coop_dp_64x128_bk32_s4_b0     |  168 |     0 |  1744 |  1024 |      0 |  16 |      0 |    0 |      96 |      0 |    0 |       0 |  58.7%
+gemm_sq_tma::coop_sk_64x128_bk32_s4_b0     |  168 |     0 |  3880 |  2048 |      0 |  30 |      0 |    9 |     192 |      0 |    0 |       0 |  52.8%
+gemm_sq_tma::small_32x64_bk16_sk0          |   80 |     0 |  1520 |   288 |      0 |   0 |      6 |   44 |      32 |     12 |   24 |       0 |  18.9%
+gemm_sq_tma::small_32x64_bk16_sk1          |   80 |     0 |  1224 |   256 |      0 |   0 |      6 |   24 |      32 |     12 |   24 |       0 |  20.9%
+gemm_sq_tma::small_32x32_bk16_sk0          |   80 |     0 |   944 |   144 |      0 |   0 |      4 |   26 |      24 |     12 |   16 |       0 |  15.3%
+gemm_sq_tma::small_32x32_bk16_sk1          |   80 |     0 |   824 |   128 |      0 |   0 |      4 |   16 |      24 |     12 |   16 |       0 |  15.5%
+gemm_sq_tma::coop_dp_128x256_bk16_s4_b0    |  168 |     0 |  3056 |  2048 |      0 |  16 |      0 |    0 |      96 |      0 |    0 |       0 |  67.0%
+gemm_sq_tma::coop_sk_128x256_bk16_s4_b0    |  168 |     0 |  6640 |  4096 |      0 |  30 |      0 |   33 |     192 |      0 |    0 |       0 |  61.7%
+gemm_sq_tma::coop_dp_128x256_bk32_s2_b0    |  168 |     0 |  5200 |  4096 |      0 |  16 |      0 |    0 |     192 |      0 |    0 |       0 |  78.8%
+gemm_sq_tma::coop_sk_128x256_bk32_s2_b0    |  168 |     0 | 10944 |  8192 |      0 |  30 |      0 |   33 |     384 |      0 |    0 |       0 |  74.9%
+gemm_sq_tma::coop_dp_256x128_bk32_s2_b0    |  168 |     0 |  5200 |  4096 |      0 |  16 |      0 |    0 |     192 |      0 |    0 |       0 |  78.8%
+gemm_sq_tma::coop_sk_256x128_bk32_s2_b0    |  168 |     0 | 10944 |  8192 |      0 |  30 |      0 |   33 |     384 |      0 |    0 |       0 |  74.9%
+gemm_sq_tma::coop_dp_128x128_bk32_s3_b0    |  168 |     0 |  2888 |  2048 |      0 |  16 |      0 |    0 |     128 |      0 |    0 |       0 |  70.9%
+gemm_sq_tma::coop_sk_128x128_bk32_s3_b0    |  168 |     0 |  6224 |  4096 |      0 |  30 |      0 |   17 |     256 |      0 |    0 |       0 |  65.8%
+gemm_sq_tma::coop_dp_128x128_bk16_s6_b0    |  168 |     0 |  1808 |  1024 |      0 |  16 |      0 |    0 |      64 |      0 |    0 |       0 |  56.6%
+gemm_sq_tma::coop_sk_128x128_bk16_s6_b0    |  168 |     0 |  4056 |  2048 |      0 |  30 |      0 |   17 |     128 |      0 |    0 |       0 |  50.5%
+gemm_sq_tma::dual_64x128_bk16_s4_b0        |  168 |     0 |  1936 |  1024 |      0 |  16 |      0 |    0 |      64 |      0 |    0 |       0 |  52.9%
+gemm_sq_tma::dual_64x128_bk32_s2_b0        |  168 |     0 |  3024 |  2048 |      0 |  16 |      0 |    0 |     128 |      0 |    0 |       0 |  67.7%
+cutlass_k13::Gemm_128x256x8_W32x64         |  122 |     0 |  1976 |   576 |      0 |   0 |      0 |   80 |      36 |    128 |  140 |       0 |  29.1%
+cutlass_k13::Gemm_32x32x8_W16x16           |   42 |     0 |   544 |    72 |      0 |   0 |      0 |   20 |       9 |     25 |   24 |       0 |  13.2%
+cutlass_k13::Gemm_64x32x8_W32x16           |   56 |     0 |   792 |   144 |      0 |   0 |      0 |   32 |      18 |     32 |   44 |       0 |  18.2%
+cutlass_k13::Gemm_32x64x8_W16x32           |   56 |     0 |   744 |   144 |      0 |   0 |      0 |   32 |      18 |     32 |   44 |       0 |  19.4%
+cutlass_k13::Gemm_64x64x8_W32x32           |   72 |     0 |  1208 |   288 |      0 |   0 |      0 |   52 |      27 |     64 |   80 |       0 |  23.8%
+cutlass_k13::Gemm_64x128x8_W32x32          |   72 |     0 |  1144 |   288 |      0 |   0 |      0 |   48 |      27 |     64 |   76 |       0 |  25.2%
+cutlass_k13::Gemm_128x64x8_W32x32          |   80 |     0 |  1176 |   288 |      0 |   0 |      0 |   48 |      27 |     64 |   76 |       0 |  24.5%
+cutlass_k13::Gemm_128x128x8_W32x64         |  118 |     0 |  1936 |   576 |      0 |   0 |      0 |   84 |      36 |    128 |  144 |       0 |  29.8%
+
+=== Detailed Top Opcodes for Representative Large-Matrix Kernels ===
+
+[gemm_sq_tma::coop_dp_256x128_bk32_s2_b0] (LDG.128=0, SETMAXREG=2)
+  Top opcodes: FFMA:4096, LDS:192, FMUL:128, PLOP3:74, CS2R:57, ISETP:52, BRA:51, UIADD3:48, LDC:37, SYNCS:36, LEA:35, IADD:34
+
+[gemm_sq_tma::coop_sk_256x128_bk32_s2_b0] (LDG.128=32, SETMAXREG=2)
+  Top opcodes: FFMA:8192, LDS:384, FMUL:256, UIADD3:179, PLOP3:151, UIMAD:134, FADD:128, BRA:122, CS2R:119, UMOV:102, ISETP:100, STG:97
+
+[gemm_sq_tma::dual_64x128_bk16_s4_b0] (LDG.128=0, SETMAXREG=2)
+  Top opcodes: FFMA:1024, IADD:86, R2UR:70, LDS:64, FMUL:64, ISETP:58, PLOP3:58, BRA:52, SYNCS:48, IMAD:45, LEA:43, LOP3:42
+
+[cutlass_k13::Gemm_128x256x8_W32x64] (LDG.128=0, SETMAXREG=0)
+  Top opcodes: FFMA:576, ISETP:315, LDS:164, STS:140, FMUL:128, STG:128, IADD:84, LDG:80, LDCU:36, BAR:34, CS2R:33, IMAD:24
+
+[cutlass_k13::Gemm_64x128x8_W32x32] (LDG.128=0, SETMAXREG=0)
+  Top opcodes: FFMA:288, ISETP:136, LDS:91, IADD:79, STS:76, FMUL:64, STG:64, LDG:48, LDCU:36, BAR:34, IMAD:25, CS2R:18
+
+[cutlass_k13::Gemm_128x128x8_W32x64] (LDG.128=0, SETMAXREG=0)
+  Top opcodes: FFMA:576, ISETP:252, LDS:164, STS:144, FMUL:128, STG:128, IADD:126, LDG:84, LDCU:41, CS2R:41, BAR:34, LOP3:26
