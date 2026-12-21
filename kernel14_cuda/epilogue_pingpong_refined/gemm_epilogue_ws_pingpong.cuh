@@ -602,10 +602,10 @@ __global__ __launch_bounds__(S::cta_threads, S::ctas_per_sm) void epilogue_ws_pi
     __syncthreads();
 
     const size_t total_work = size_t(tiles_m) * tiles_n * parts;
-    const unsigned k_tiles = (unsigned(p.k) + S::K - 1) / S::K;
+    const unsigned k_tiles = (unsigned(p.k) + S::K - 1) / S::K;// CEIL_DIV(p.k,S::K);
     const bool paired = total_work >= size_t(2) * gridDim.x;
 
-    auto get_work_id = [&](unsigned local_idx) -> size_t {
+    auto get_work_id = [&](unsigned local_idx) -> size_t {// local_idx:CTA 内部的局部任务编号
         if (paired) return (size_t(local_idx >> 1) * gridDim.x + blockIdx.x) * 2 + (local_idx & 1u);
         return size_t(local_idx) * gridDim.x + blockIdx.x;
     };

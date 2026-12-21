@@ -40,8 +40,8 @@ Producer 与 Consumer 角色固定
 // Arithmetic is row-major FP32 FMA in increasing K order; microtiles are tuned.
 // This is not an SM90 TMA/WGMMA kernel or a CUTLASS library instantiation.
 namespace kernel7_ws_v2 {
-__device__ __forceinline__ void named_wait(int id,int count){asm volatile("bar.sync %0, %1;"::"r"(id),"r"(count):"memory");}// PTX barrier操作
-__device__ __forceinline__ void named_arrive(int id,int count){asm volatile("bar.arrive %0, %1;"::"r"(id),"r"(count):"memory");} // PTX 把参数放入GPU寄存器操作？
+__device__ __forceinline__ void named_wait(int id,int count){asm volatile("bar.sync %0, %1;"::"r"(id),"r"(count):"memory");} // 执行 PTX：bar.sync id, count
+__device__ __forceinline__ void named_arrive(int id,int count){asm volatile("bar.arrive %0, %1;"::"r"(id),"r"(count):"memory");} // 执行 PTX：bar.arrive id, count
 /*
 task：当前线程块处理的第几个逻辑 tile
 mt：M 方向的 tile 数量
@@ -51,6 +51,8 @@ valid = task < mt * nt;
 */
 struct Tile { int m,n; bool valid; }; // M是tile  M's direction coordinate;n is N's direction coordinate
 template<bool Raster> __host__ __device__ inline Tile tile_coord(int task,int mt,int nt) {
+    // 把线性的任务编号 task 转成输出矩阵的 tile 坐标 (m, n)
+    // mt 和 nt 分别是 M、N 方向的 tile 数；返回的 valid 表示该坐标是否在有效 tile 网格内
     if constexpr(!Raster) return {task/nt, task%nt, task<mt*nt};
     else {
         using S=cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<4>;

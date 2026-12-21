@@ -19,17 +19,20 @@
 namespace gemm14_fused_epi_wspp {
 
 struct Plan {
-    int tile;
-    int parts;
+    int tile; // Tile 配置方案的id
+    int parts; // 	Split-K 计划划分的份数
 };
 
 namespace detail {
 
 struct Problem {
     int m, n, k;
+    // a, b, c矩阵的指针
     const float* a;
     const float* b;
     float* c;
+    // 指向 GPU Global Memory 中用于存放 Split-K 中间计算结果的临时空间。
+    // 如果实际 parts = 1，则不需要 Workspace，直接将计算结果写入 C 矩阵。
     float* workspace;
     float alpha, beta;
 };
@@ -90,10 +93,11 @@ __device__ __forceinline__ void wg_reg_inc() {
 #endif
 }
 
+// Pipeline 中 Shared Memory Stage 的总数量
 template<int Stages>
 struct PipeState {
-    int stage;
-    uint32_t phase;
+    int stage;// 当前正在操作的 Shared Memory Stage 编号
+    uint32_t phase;// 当前 Barrier 的同步阶段标志，在 0 和 1 之间切换
 
     __device__ __forceinline__ void step() {
         ++stage;
@@ -123,11 +127,12 @@ struct EpilogueOrderBarrier {
 };
 
 template<int BM, int BN, int WM, int WN, int BK, int StagesPerPipe_, int EpiG_, int CtasPerSm_, uint32_t ProdRegs_, uint32_t ConsRegs_, unsigned GroupM_>
+// 
 struct Shape {
     static constexpr int M = BM, N = BN, K = BK;
     static constexpr int warp_m = WM, warp_n = WN;
     static constexpr int warps_m = BM / WM, warps_n = BN / WN;
-    static constexpr int wg_threads = 128;
+    static constexpr int wg_threads = 128;// warp-group-threads, 表示一个warp group里面thread的个数
     static constexpr int cta_threads = 384;
     static constexpr int stages = StagesPerPipe_;
     static constexpr int ctas_per_sm = CtasPerSm_;
@@ -150,7 +155,7 @@ struct Shape {
     static constexpr bool use_smem_epi = (BN >= 16);
     static constexpr int epi_pad = (BN % 32 == 0) ? 16 : ((BN % 32 == 16) ? 0 : 8);
     static constexpr int epi_stride = BN + epi_pad;
-    static constexpr int epi_base_rows = warps_m * lanes_m;
+    static constexpr int epi_base_rows = warps_m * lanes_m;// 一个CTA里面lanes的数目
     static constexpr int epi_rows_per_iter_g = EpiG_;
     static constexpr int epi_slice_rows = epi_rows_per_iter_g * epi_base_rows;
     static constexpr int epi_smem_floats = use_smem_epi ? (epi_slice_rows * epi_stride) : 0;
@@ -163,6 +168,7 @@ struct Shape {
 };
 
 // GroupM = 8 for 64x128 large tiles (Tile 0 & Tile 7); use_smem_epi = false for Tile 8 (BN=8)
+// template<int BM, int BN, int WM, int WN, int BK, int StagesPerPipe_, int EpiG_, int CtasPerSm_, uint32_t ProdRegs_, uint32_t ConsRegs_, unsigned GroupM_>
 #define GEMM14_FEWSPP_SHAPES(X) \
     X(0,   64, 128, 32, 64, 16, 3, 4, 1, 72, 168, 8) \
     X(1,  128,  64, 64, 32, 16, 3, 2, 1, 72, 168, 4) \
@@ -344,16 +350,18 @@ __device__ __forceinline__ void store(float* c, float sum, float alpha, float be
     *c = beta == 0.0f ? alpha * sum : fmaf(alpha, sum, beta * *c);
 }
 
+// 保存当前计算任务的完整描述信息
 struct WorkDesc {
     unsigned row_u;
     unsigned col_u;
     unsigned begin_u;
     unsigned end_u;
-    unsigned k_steps;
+    unsigned k_steps;// 当前任务总共需要搬运多少组 A、B Tile，k_steps=CEIL_DIV((end_u-begin_u),S::K);
     unsigned split_id;
     bool full_tile;
 };
 
+// 确定当前任务在M,N,K方向的计算范围，以及其他一些辅助信息
 template<class S, bool Split>
 __device__ __forceinline__ WorkDesc decode_work(
     const Problem& p, size_t work_id, unsigned tiles_m, unsigned tiles_n, unsigned parts, unsigned k_tiles) {
@@ -387,8 +395,8 @@ __device__ __forceinline__ void consumer_mainloop(
     unsigned k_steps,
     int r0, int c0,
     float (&accum)[S::rows_per_lane][S::cols_per_lane]) {
-    constexpr int RM = S::rows_per_lane;
-    constexpr int RN = S::cols_per_lane;
+    constexpr int RM = S::rows_per_lane; // 每个lane的m规模
+    constexpr int RN = S::cols_per_lane; // 每个lane的n规模
     auto row_offset = [](int i) {
         return (i / S::subtile_m) * S::lanes_m * S::subtile_m + i % S::subtile_m;
     };
@@ -418,9 +426,9 @@ __device__ __forceinline__ void consumer_mainloop(
         load_fragment(0, a_fragments[0], b_fragments[0]);
         #pragma unroll
         for (int k = 0; k < S::K; ++k) {
-            const int current = k & 1;
+            const int current = k & 1;// 确定当前用于计算的寄存器缓冲区
             if (k + 1 < S::K)
-                load_fragment(k + 1, a_fragments[current ^ 1], b_fragments[current ^ 1]);
+                load_fragment(k + 1, a_fragments[current ^ 1], b_fragments[current ^ 1]);// current ^ 1：确定用于预加载下一轮数据的缓冲区
             const float* av = a_fragments[current];
             const float* bv = b_fragments[current];
             #pragma unroll
@@ -541,16 +549,17 @@ template<class S, bool Split, bool SourceNeeded, bool UseEpi>
 __global__ __launch_bounds__(S::cta_threads, S::ctas_per_sm) void epilogue_ws_pingpong_kernel(
     Problem p, unsigned tiles_m, unsigned tiles_n, unsigned parts,
     bool vector_a, bool vector_b) {
-    extern __shared__ __align__(128) unsigned char smem_raw[];
+    extern __shared__ __align__(128) unsigned char smem_raw[];// __align__(128)表示按照128bytes对齐的动态共享内存数组
 
     float* pipe0_base = reinterpret_cast<float*>(smem_raw);
     float* pipe1_base = pipe0_base + S::pipe_floats;
-    const size_t epi_offset = ((size_t(2) * S::pipe_floats * sizeof(float) + 127) & ~size_t(127));
+    const size_t epi_offset = ((size_t(2) * S::pipe_floats * sizeof(float) + 127) & ~size_t(127));// 128bytes向上对齐的措施
     float* epi_smem = reinterpret_cast<float*>(smem_raw + epi_offset);
     constexpr size_t epi_bytes = UseEpi ? (size_t(S::epi_smem_floats) * sizeof(float)) : 0;
     const size_t bar_offset = UseEpi
         ? ((epi_offset + epi_bytes + 15) & ~size_t(15))
         : ((size_t(2) * S::pipe_floats * sizeof(float) + 15) & ~size_t(15));
+    // 为什么barrier 要用uint64_t？
     uint64_t* full0 = reinterpret_cast<uint64_t*>(smem_raw + bar_offset);
     uint64_t* empty0 = full0 + S::stages;
     uint64_t* full1 = empty0 + S::stages;
@@ -571,12 +580,13 @@ __global__ __launch_bounds__(S::cta_threads, S::ctas_per_sm) void epilogue_ws_pi
     }
     __syncthreads();
 
+    // total_work 就是整体的“任务数量”，一个任务表示一个CTA需要执行一次
     const size_t total_work = size_t(tiles_m) * tiles_n * parts;
     const unsigned k_tiles = (unsigned(p.k) + S::K - 1) / S::K;
     const bool paired = total_work >= size_t(2) * gridDim.x;
 
     auto get_work_id = [&](unsigned local_idx) -> size_t {
-        if (paired) return (size_t(local_idx >> 1) * gridDim.x + blockIdx.x) * 2 + (local_idx & 1u);
+        if (paired) return (size_t(local_idx >> 1) * gridDim.x + blockIdx.x) * 2 + (local_idx & 1u);// 这一行没看懂？
         return size_t(local_idx) * gridDim.x + blockIdx.x;
     };
 
@@ -599,12 +609,15 @@ __global__ __launch_bounds__(S::cta_threads, S::ctas_per_sm) void epilogue_ws_pi
             const bool has1 = (wid1 < total_work);
             const WorkDesc w1 = has1 ? decode_work<S, Split>(p, wid1, tiles_m, tiles_n, parts, k_tiles) : WorkDesc{};
 
+            // lead 表示 Producer 优先向 Pipeline 0 推送的 K Tile 数量
             const unsigned lead = has1 ? (w0.k_steps < unsigned(S::stages) ? w0.k_steps : unsigned(S::stages)) : w0.k_steps;
+            // total_pushes 表示 Producer 完成当前这一组 Work 需要执行的数据推送总次数。
             const unsigned total_pushes = w0.k_steps + (has1 ? w1.k_steps : 0u);
-            unsigned s0 = 0u, s1 = 0u;
+            unsigned s0 = 0u, s1 = 0u;// 表示这两个 Work Tile 当前已经分配了多少次数据搬运任务，K 方向的任务进度计数器
 
             #pragma unroll 1
             for (unsigned step = 0; step < total_pushes; ++step) {
+                // 决定为哪个 Consumer 供数
                 bool pick0;
                 if (!has1 || s1 >= w1.k_steps) pick0 = true;
                 else if (s0 >= w0.k_steps) pick0 = false;
@@ -619,14 +632,15 @@ __global__ __launch_bounds__(S::cta_threads, S::ctas_per_sm) void epilogue_ws_pi
                 const unsigned ks = pick0 ? s0++ : s1++;
                 const unsigned k0 = w.begin_u + ks * S::K;
 
-                const int slot = st.stage;
+                // 等待 Stage 空闲并计算写入地址
+                const int slot = st.stage; // 就是获取当前选中的 Pipeline 即将写入的 Stage 编号。
                 mbar_wait(&empty_b[slot], st.phase);
                 float* as_slot = pipe_base + size_t(slot) * S::stage_floats;
                 float* bs_slot = as_slot + S::stage_a_floats;
 
-                const bool k_in = (k0 + S::K <= w.end_u);
-                const bool b_in = k_in && (w.col_u + S::N <= unsigned(p.n));
-                const bool a_in = k_in && (w.row_u + S::M <= unsigned(p.m));
+                const bool k_in = (k0 + S::K <= w.end_u);// 当前 K Tile 是否完整
+                const bool b_in = k_in && (w.col_u + S::N <= unsigned(p.n));// A Tile 是否完全位于有效范围内
+                const bool a_in = k_in && (w.row_u + S::M <= unsigned(p.m));// B Tile 是否完全位于有效范围内
 
                 if (a_in && b_in) {
                     if (vector_b)
@@ -827,19 +841,23 @@ __global__ void reduce_vec4(Problem p, size_t vec_count, int parts) {
     }
 }
 
-template<class S, bool Split, bool SourceNeeded, bool UseEpi>
+template<class S, bool Split, bool SourceNeeded, bool UseEpi>// SourceNeeded表示的是是否需要读取原始的C
 cudaError_t launch_kernel(const Problem& p, unsigned grid_x, unsigned mt, unsigned nt, unsigned parts,
                           bool vector_a, bool vector_b, cudaStream_t stream) {
-    constexpr size_t epi_offset = ((size_t(2) * S::pipe_floats * sizeof(float) + 127) & ~size_t(127));
-    constexpr size_t epi_bytes = UseEpi ? (size_t(S::epi_smem_floats) * sizeof(float)) : 0;
-    constexpr size_t bar_offset = UseEpi
+    constexpr size_t epi_offset = ((size_t(2) * S::pipe_floats * sizeof(float) + 127) & ~size_t(127));// Epilogue SEME区域的起始偏移量，按 128 字节对齐
+    constexpr size_t epi_bytes = UseEpi ? (size_t(S::epi_smem_floats) * sizeof(float)) : 0;// Epilogue 区域占用的SEME大小
+    constexpr size_t bar_offset = UseEpi// Barrier（同步屏障）区域的起始偏移量，按 16 字节对齐（也是在SEME中）
         ? ((epi_offset + epi_bytes + 15) & ~size_t(15))
         : ((size_t(2) * S::pipe_floats * sizeof(float) + 15) & ~size_t(15));
-    constexpr int shared_bytes = static_cast<int>(bar_offset + (4 * S::stages + 2) * sizeof(uint64_t));
+    // (4 * S::stages + 2) * sizeof(uint64_t)是barrier空间，每个pipeline的每个stage都需要一个full barrier 和 一个empty barrier，我的代码设计有两个pipeline，并且最后独立于pipeline之外还有Epilogue Order需要两个barrier
+    constexpr int shared_bytes = static_cast<int>(bar_offset + (4 * S::stages + 2) * sizeof(uint64_t));// 表示每个 CTA需要分配的动态SEME总大小，单位bytes
 
+    // CUDA Kernel 使用超过 48 KB 的每 Block 共享内存时，需要显式申请更大的动态共享内存上限。 
     if constexpr (shared_bytes > 48 * 1024) {
-        cudaError_t status = cudaFuncSetAttribute(
+        cudaError_t status = cudaFuncSetAttribute(// cudaFuncSetAttribute：设置指定 Kernel 的属性。
             epilogue_ws_pingpong_kernel<S, Split, SourceNeeded, UseEpi>,
+            // cudaFuncAttributeMaxDynamicSharedMemorySize：指定要设置的属性为动态共享内存大小上限。
+            // shared_bytes：需要设置的上限大小。
             cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
         if (status != cudaSuccess) return status;
     }
@@ -850,16 +868,17 @@ cudaError_t launch_kernel(const Problem& p, unsigned grid_x, unsigned mt, unsign
 
 template<class S>
 cudaError_t launch_tiled(const Problem& p, int parts, cudaStream_t stream) {
-    const unsigned mt = blocks(p.m, S::M), nt = blocks(p.n, S::N);
+    // blocks(int count, int width);在这里就是向上取整函数
+    const unsigned mt = blocks(p.m, S::M), nt = blocks(p.n, S::N);// 所以mt和nt分别是m方向的CTA数量和n方向的CTA数量；
     const size_t count = size_t(p.m) * p.n;
     const bool vector_a = (p.k & 3) == 0 && (reinterpret_cast<std::uintptr_t>(p.a) & 15) == 0;
     const bool vector_b = (p.n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(p.b) & 15) == 0;
     const float* out_base = parts == 1 ? p.c : p.workspace;
     const bool vector_c = (p.n & 3) == 0 && (reinterpret_cast<std::uintptr_t>(out_base) & 15) == 0;
     const bool use_epi = S::use_smem_epi && vector_c;
-    const size_t total_work = size_t(mt) * nt * parts;
+    const size_t total_work = size_t(mt) * nt * parts; // 总的Tile数量，一个CTA可能需要执行多个tile，因为Persistent CTA
     const unsigned max_ctas = static_cast<unsigned>(cached_sm_count() * S::ctas_per_sm);
-    const unsigned grid_x = static_cast<unsigned>(std::min<size_t>(total_work, max_ctas));
+    const unsigned grid_x = static_cast<unsigned>(std::min<size_t>(total_work, max_ctas));// 实际启动的CTA数量
 
     if (parts == 1) {
         if (p.beta == 0.0f) {
@@ -874,7 +893,7 @@ cudaError_t launch_tiled(const Problem& p, int parts, cudaStream_t stream) {
             return launch_kernel<S, false, true, false>(p, grid_x, mt, nt, 1u, vector_a, vector_b, stream);
         }
     }
-
+    // parts != 1的情况，也就是Split == ture;
     cudaError_t status;
     if constexpr (S::use_smem_epi) {
         if (use_epi) status = launch_kernel<S, true, false, true>(p, grid_x, mt, nt, static_cast<unsigned>(parts), vector_a, vector_b, stream);
@@ -884,7 +903,7 @@ cudaError_t launch_tiled(const Problem& p, int parts, cudaStream_t stream) {
     }
     if (status != cudaSuccess) return status;
 
-    const bool enough_blocks = (parts >= 32) ? (count >= 4ULL * 32 * 26) : (count >= 4ULL * 256 * 26);
+    const bool enough_blocks = (parts >= 32) ? (count >= 4ULL * 32 * 26) : (count >= 4ULL * 256 * 26);// count表示C总的entries的个数
     const bool reduce_v4 = enough_blocks && (count & 3) == 0 &&
         (reinterpret_cast<std::uintptr_t>(p.c) & 15) == 0 &&
         (reinterpret_cast<std::uintptr_t>(p.workspace) & 15) == 0;
@@ -908,7 +927,7 @@ cudaError_t launch_tiled(const Problem& p, int parts, cudaStream_t stream) {
 inline Plan select_plan(int m, int n, int k) {
     if (m <= 0 || n <= 0 || k <= 8 ||
         (size_t(m) * n <= 1024 && k <= 64) ||
-        ((m == 1 || n == 1) && k <= 512)) return {-1, 1};
+        ((m == 1 || n == 1) && k <= 512)) return {-1, 1};// tile=-1表示不用tiled gemm, 改成运算Direct gemm
 
     if (n <= 8 && k >= 256) return {8, k >= 16384 ? 256 : 8};
     if (n <= 16 && k >= 256) {
@@ -924,6 +943,7 @@ inline Plan select_plan(int m, int n, int k) {
     return {0, 1};
 }
 
+// 确定实际要用到的split-k的个数
 inline int effective_parts(Plan plan, int k) {
     if (plan.tile == -1 || k <= 0) return 1;
     int tile_k = plan.tile >= 8 ? 32 : 16;
